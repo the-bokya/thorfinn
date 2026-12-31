@@ -117,7 +117,7 @@ export function SandboxPage({ id, tab: at, state }: { id: string; tab: string; s
       {s.error && <Problem>{s.error}</Problem>}
       <Tabs className="min-h-0 flex-1" value={tab} onValueChange={(v) => { history.replaceState(null, "", `#/sandbox/${id}${v === "agent" ? "" : `/${v}`}`); window.dispatchEvent(new HashChangeEvent("hashchange")) }}>
         <div className="flex flex-wrap items-center gap-2"><TabsList>{TABS.map(([v, l, i]) => <TabsTrigger key={v} value={v} aria-label={l}><Icon of={i} /><span className="max-lg:hidden">{l}</span></TabsTrigger>)}</TabsList><div ref={setBar} hidden={tab !== "agent"} className="flex min-w-0 flex-1 justify-end" /><div ref={setEvents} hidden={tab !== "history"} /></div>
-        {pane("agent", on ? <OpenCode id={s.id} base={box ? undefined : "orchestrator"} ready={s.model_ready} bar={bar} /> : off, "flex flex-col")}
+        {pane("agent", on ? <OpenCode id={s.id} base={box ? undefined : "orchestrator"} ready={s.model_ready} bar={bar} boss={state.sandboxes.find((o) => o.id === s.owner)} /> : off, "flex flex-col")}
         {pane("terminal", on ? <Terminal key={s.started_at} id={s.id} /> : off, "flex flex-col")}
         {pane("prompt", <ScopeEditor scope={`sandbox:${s.id}`} />)}{pane("network", <Network s={s} />)}{pane("snapshots", <Snapshots s={s} />)}{pane("knowledge", <Entries sandbox={s.id} />)}{pane("history", <Events sandbox={s.id} bar={events} />)}
       </Tabs>

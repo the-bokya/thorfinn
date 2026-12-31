@@ -3,11 +3,25 @@ import { ArrowExpand01Icon, ArrowShrink01Icon, LinkSquare02Icon, ReloadIcon } fr
 import { Into, NoModel, Problem } from "@/components/bits"
 import { IconButton } from "@/components/icon"
 import { ModelPicker } from "@/components/model-select"
-import { usePoll } from "@/lib/api"
+import { Button } from "@/components/ui/button"
+import { ago, exact, usePoll } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
+type Ran = { id: number; at: number; action: string; detail: Record<string, unknown> }
+/** An orchestrator can run commands in a sandbox itself. Then there is no chat here, so show what it does. */
+function Direct({ id, boss }: { id: string; boss: { id: string; name: string } }) {
+  const { data } = usePoll<Ran[]>(`/events?sandbox_id=${id}&limit=60`, 3000)
+  const [open, setOpen] = useState(0)
+  const ran = data?.filter((e) => e.action === "run command" && e.detail.command) ?? []
+  return <section aria-label="Commands of the orchestrator" className="flex max-h-[60%] min-h-0 shrink-0 flex-col rounded-lg border text-xs">
+    <div className="flex h-9 shrink-0 items-center gap-2 pr-1.5 pl-2.5"><span className="min-w-0 flex-1 truncate"><span className="font-medium">{boss.name}</span> <span className="text-muted-foreground">works here directly, so this sandbox has no chat of its own yet.</span></span><Button size="sm" nativeButton={false} render={<a href={`#/sandbox/${boss.id}`} />}>Open its chat</Button></div>
+    {ran.length > 0 && <div className="min-h-0 divide-y overflow-auto border-t">{ran.map((e) => <button key={e.id} type="button" aria-expanded={open === e.id} onClick={() => setOpen(open === e.id ? 0 : e.id)} className="flex w-full items-start gap-3 px-2.5 py-1.5 text-left outline-none hover:bg-muted/50 focus-visible:bg-muted">
+      <span className="w-16 shrink-0 text-[11px] text-muted-foreground tabular-nums" title={exact(e.at)}>{ago(e.at)}</span><code className={cn("min-w-0 flex-1 text-[11px]", open === e.id ? "break-words whitespace-pre-wrap" : "truncate")}>{String(e.detail.command)}</code></button>)}</div>}
+  </section>
+}
+
 /** opencode's own web interface, from inside the sandbox. It has its own address, so it cannot reach the panel. Its toolbar goes into `bar`. */
-export function OpenCode({ id, ready, base, bar }: { id: string; ready: boolean; base?: string; bar?: HTMLElement | null }) {
+export function OpenCode({ id, ready, base, bar, boss }: { id: string; ready: boolean; base?: string; bar?: HTMLElement | null; boss?: { id: string; name: string } }) {
   const { data, error } = usePoll<{ host: string; session: string | null; latest: string | null }>(`/opencode/${id}`, 5000)
   const [n, setN] = useState(0)
   const [came, setCame] = useState(-1)
@@ -29,6 +43,7 @@ export function OpenCode({ id, ready, base, bar }: { id: string; ready: boolean;
       </div></Into>
       {!ready && <NoModel id={id} />}
       {error && <Problem>{error}</Problem>}
+      {data && !data.session && !data.latest && boss && !full && <Direct id={id} boss={boss} />}
       <div className="relative min-h-0 flex-1 overflow-hidden rounded-lg border">
         {root && <iframe key={n} src={root} title="opencode" allow="clipboard-read; clipboard-write" onLoad={() => setCame(n)} className="absolute inset-0 size-full" />}
         {came !== n && !error && <div role="status" className="appear-late pointer-events-none absolute inset-0 grid place-items-center text-xs text-muted-foreground">Connecting…</div>}
