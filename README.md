@@ -143,7 +143,7 @@ If you lock yourself out: `cd /opt/sandbox-panel/backend && sudo ../venv/bin/pyt
 
 Limits to know about:
 
-- **User accounts are new.** Their test suite, `tests/users.py`, has not been run yet. Until it has, add only people you trust.
+- **User accounts are new.** Their tests in `tests/users.py` pass, but they have seen little real use. Start with people you trust.
 - The panel runs as root, because it manages virtual machines and networks.
 - An agent has root inside its sandbox. The classifier and approvals are a help, not a wall. For hard limits use network rules.
 - Admins see everything, including other people's sandboxes. Anything in the sandbox of an admin can read the shared model key.

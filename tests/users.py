@@ -83,8 +83,8 @@ def main(admin):
     # Bob has one of everything. Ann tries each.
     snap = b.do("POST", f"/snapshots/{B}", {"name": "s"})["id"]; tpl = b.do("POST", f"/snapshots/{B}", {"name": "t", "template": True})["id"]
     box = b.do("POST", "/boxes", {"name": "e2e-ubox"})["id"]
-    run(b, B, "kb add fact e2euser/secret 'bob knows' --box e2e-ubox --tag e2ebob; kb step e2ebobchain one 'First'; true"); k = next((x for x in b.get("/knowledge?q=e2euser")), None)
-    check("bob's agent can record", k, run(b, B, "kb add fact e2euser/secret 'bob knows' --box e2e-ubox 2>&1; kb --help | head -30")); view = b.do("POST", "/views", {"title": "e2e", "body": "root = Text(\"x\")"})["id"]
+    run(b, B, "kb fact e2euser/secret 'bob knows' --box e2e-ubox --tag e2ebob; kb step e2ebobchain one 'First'; true"); k = next((x for x in b.get("/knowledge?q=e2euser")), None)
+    check("bob's agent can record", k, run(b, B, "kb fact e2euser/secret 'bob knows' --box e2e-ubox 2>&1; kb --help | head -30")); view = b.do("POST", "/views", {"title": "e2e", "body": "root = Text(\"x\")"})["id"]
     ask = db.insert("approvals", created_at=time.time(), action="tool_call", args=json.dumps({"sandbox_id": B, "session": "x", "request": "y"}), reason="e2e", by_id=None)
     port = db.insert("approvals", created_at=time.time(), action="expose_port", args=json.dumps({"sandbox_id": B, "ip": "192.0.2.1", "public_port": 81}), reason="e2e", by_id=O)
     pol = {"default": "allow", "rules": []}
