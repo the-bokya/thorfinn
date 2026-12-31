@@ -140,7 +140,7 @@ If you lock yourself out: `cd /opt/sandbox-panel/backend && sudo ../venv/bin/pyt
 - opencode's interface comes from inside the sandbox, so it is not trusted. It gets its own web origin and cannot call the panel.
 - Every request is checked for the user's role and for who owns the sandbox. Routes without a rule are for admins only.
 - No sandbox gets the key of a shared model provider, not even one of an admin. Model calls go through the server, which adds it.
-- Password hashes, provider keys, variables and tokens are encrypted in the database with AES-256-GCM. The key is in `/etc/sandbox-panel/key`, for root only. Back it up apart from the database: one is useless without the other.
+- Password hashes, provider keys, variables and the Telegram token are encrypted in the database with AES-256-GCM. The key is in `/etc/sandbox-panel/key`, for root only. Back it up apart from the database: one is useless without the other.
 - Passwords are hashed with scrypt. Sign-ins can be ended, and guessing is slowed down.
 
 Limits to know about:
