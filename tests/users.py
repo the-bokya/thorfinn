@@ -56,7 +56,7 @@ def clean(admin):
             admin("DELETE", f"/users/{u['id']}")
     for s in admin.get("/state")["sandboxes"]:
         if s["name"].startswith("e2e-u"): admin("DELETE", f"/sandboxes/{s['id']}")
-    for k in admin.get("/knowledge?limit=500&q=e2euser"): admin("DELETE", f"/knowledge/{k['id']}")
+    for k in admin.get("/knowledge?limit=500&q=e2euser") + admin.get("/knowledge?limit=500&q=e2ebobchain"): admin("DELETE", f"/knowledge/{k['id']}")
     for b in admin.get("/boxes")["boxes"]:
         if b["name"].startswith("e2e-u"): admin("DELETE", f"/boxes/{b['id']}")
 
