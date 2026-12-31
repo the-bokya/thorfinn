@@ -1,0 +1,19 @@
+[Unit]
+Description=Sandbox control panel
+After=sandbox-gateway.service
+RequiresMountsFor=/var/lib/sandboxes/pool
+[Service]
+WorkingDirectory=/opt/sandbox-panel/backend
+ExecStart=/opt/sandbox-panel/venv/bin/python -m panel.app
+Restart=always
+RestartSec=2
+# Sandboxes keep running when the panel restarts.
+KillMode=process
+LimitNOFILE=65536
+# Only limits that need no mount namespace of their own: the sandboxes' folders and networks must stay visible to the server.
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=opencode server
+StartLimitIntervalSec=0
+[Service]
+User=agent
+WorkingDirectory=/home/agent/work
+EnvironmentFile=/run/sandbox/opencode-env
+ExecStart=/bin/bash -c '. /run/sandbox/env; exec opencode serve --hostname 127.0.0.1 --port 4096'
+Restart=on-failure
+RestartSec=3

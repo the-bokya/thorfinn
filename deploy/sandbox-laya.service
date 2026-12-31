@@ -1,0 +1,29 @@
+[Unit]
+Description=Laya, the local classifier for agent actions
+[Service]
+Environment=LAYA_MODEL=/var/lib/sandboxes/laya/model LAYA_THREADS=4 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 USE_TF=0 HOME=/tmp
+ExecStart=/var/lib/sandboxes/laya/venv/bin/python -B /opt/sandbox-panel/laya/service.py
+Restart=always
+RestartSec=5
+DynamicUser=yes
+RuntimeDirectory=sandbox-laya
+RuntimeDirectoryMode=0700
+StateDirectory=sandbox-laya
+StateDirectoryMode=0700
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+MemoryMax=4G
+CPUWeight=50
+[Install]
+WantedBy=multi-user.target

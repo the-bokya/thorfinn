@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""The knowledge base that all sandboxes share.
+
+  kb state KEY VALUE        current state, replaces the last value
+  kb fact KEY VALUE         something learned to be true
+  kb note TITLE [TEXT|-]    longer knowledge, "-" reads stdin
+  kb search [WORDS]         search, or list the latest. Prints [id kind] key = value #tags
+  kb tag ID... +TAG -TAG    add tags to your own entries, or remove them
+  kb tags                   list the tags in use
+  kb boxes                  list the boxes that knowledge is sorted into
+  kb step CHAIN ID TITLE [time=ISO] [lane=SYSTEM] [detail=..] [about=..] [certainty=confirmed|probable|unknown] [entry=true]
+  kb link CHAIN FROM TO [how=..] [certainty=..]     how one step led to another
+  kb chains                 list the chains
+  kb chain CHAIN            show a chain
+  kb meta [PATH]            show this sandbox's metadata, or one part of it, such as instance/id
+
+Options for state, fact, note, step and link:
+  --box NAME                put it in a box
+  --tag TAG                 tag it. Repeat it, or use commas. On an update this replaces the old tags
+Filters for search and chains. All of them must fit:
+  --box NAME  --tag TAG  --from SANDBOX (name, id or me)  --since 30m|24h|7d|DATE
+Only for search: --kind state|fact|note|step|link  --limit N (at most 500)
+--box also works for tags. --json prints search, tags, boxes and chains as JSON. "--" ends the options.
+"""
+import datetime, json, sys, urllib.error, urllib.parse, urllib.request
+
+m = json.load(open("/run/sandbox/metadata.json"))
+
+
+def call(method, path, body=None):
+    r = urllib.request.Request(m["endpoint"]["url"] + path, method=method, data=json.dumps(body).encode() if body else None,
+                               headers={"Authorization": "Bearer " + open("/run/sandbox/token").read(), "Content-Type": "application/json"})
+    try:
+        return json.load(urllib.request.build_opener(urllib.request.ProxyHandler({})).open(r, timeout=15))
+    except urllib.error.HTTPError as e:
+        sys.exit(f"{e.code}: {e.read().decode()}")
+
+
+WRITE, READ = ("state", "fact", "note", "step", "link"), ("search", "chains", "tags", "boxes")
+
+
+def options(args):
+    """Options can stand anywhere. What an option is depends on the command, so that a value may contain other dashes."""
+    known = {"--box": "box", "--tag": "tag", "--tags": "tag"}
+    verb = next((x for i, x in enumerate(args) if x in WRITE + READ and (i == 0 or args[i - 1] not in ("--box", "--tag", "--tags", "--from", "--since", "--kind", "--limit"))), "")
+    if verb in READ:
+        known.update({"--from": "sandbox", "--since": "since", "--kind": "kind", "--limit": "limit"})
+    elif verb not in WRITE:
+        return args, {}, False
+    rest, o, js, i = [], {"tag": []}, False, 0
+    while i < len(args):
+        k, eq, v = args[i].partition("=")
+        if args[i] == "--":
+            rest += args[i + 1:]
+            break
+        if k in known:
+            if not eq:
+                i += 1
+                if i == len(args):
+                    sys.exit(f"{k} needs a value")
+                v = args[i]
+            if known[k] == "tag":
+                o["tag"] += [t for t in v.split(",") if t.strip()]
+            else:
+                o[known[k]] = v
+        elif verb in READ and args[i] == "--json":
+            js = True
+        elif verb in READ and args[i].startswith("--"):
+            sys.exit(f"Unknown option {args[i]}. Run kb to see all")
+        else:
+            rest.append(args[i])
+        i += 1
+    return rest, o, js
+
+
+def get(path, **more):
+    q = [(k, v) for k, v in {**o, **more}.items() if k != "tag"] + [("tag", t) for t in o.get("tag", [])]
+    return call("GET", path + "?" + urllib.parse.urlencode(q))
+
+
+a, o, js = options(sys.argv[1:])
+put = {k: v for k, v in (("box", o.get("box")), ("tags", o.get("tag"))) if v}
+if len(a) >= 2 and a[0] in ("state", "fact", "note"):
+    v = " ".join(a[2:])
+    if v in ("", "-") and a[0] == "note":
+        v = sys.stdin.read()
+    try:
+        v = json.loads(v)
+    except ValueError:
+        pass
+    print(call("POST", "/v1/knowledge", {"kind": a[0], "key": a[1], "value": v, **put})["id"])
+elif len(a) >= 4 and a[0] in ("step", "link"):
+    b = dict(zip(("chain", "id", "title") if a[0] == "step" else ("chain", "from_step", "to_step"), a[1:4]), kind=a[0], **put)
+    for x in a[4:]:
+        k, eq, v = x.partition("=")
+        if not eq:
+            sys.exit(f"Write options as name=value: {x}")
+        b[k] = v == "true" if k == "entry" else v
+    print(call("POST", "/v1/knowledge", b)["id"])
+elif len(a) == 2 and a[0] == "chain":
+    print(json.dumps(call("GET", "/v1/chains/" + urllib.parse.quote(a[1], safe="")), indent=1))
+elif a[:1] == ["tag"] and len(a) >= 3:
+    ids, add, drop = [x for x in a[1:] if x.isdigit()], [x[1:] for x in a[1:] if x[0:1] == "+"], [x[1:] for x in a[1:] if x[0:1] == "-"]
+    if len(ids) + len(add) + len(drop) != len(a) - 1:
+        sys.exit("Write kb tag ID... +TAG -TAG")
+    print("changed", call("POST", "/v1/tags", {"ids": [int(i) for i in ids], "add": add, "remove": drop})["changed"])
+elif a[:1] == ["search"]:
+    r = get("/v1/knowledge", q=" ".join(a[1:]))["items"]
+    if js:
+        print(json.dumps(r, indent=1))
+    else:
+        for i in r:
+            at = datetime.datetime.fromtimestamp(i["updated_at"], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+            print(f"[{i['id']} {i['kind']}] {i['key']} = {json.dumps(i['value'], ensure_ascii=False)}{''.join(' #' + t for t in i['tags'])}  ({i['box_name'] or 'no box'}, {i['sandbox_name']}, {at})")
+elif a in (["boxes"], ["tags"], ["chains"]):
+    r = get("/v1/" + a[0])
+    if js:
+        print(json.dumps(r, indent=1))
+    else:
+        for b in r:
+            print(f"{b['name']} ({b['steps']} steps){''.join(' #' + t for t in b['tags'])}" if a[0] == "chains" else f"{b['name']} ({b['entries']})" + (f": {b['about']}" if b.get("about") else ""))
+elif a[:1] == ["meta"]:
+    d = m
+    for p in filter(None, "/".join(a[1:]).split("/")):
+        try:
+            d = d[p]
+        except (KeyError, TypeError):
+            sys.exit(f"No such metadata: {p}")
+    print(d if isinstance(d, str) else json.dumps(d, indent=2))
+else:
+    sys.exit(__doc__)
