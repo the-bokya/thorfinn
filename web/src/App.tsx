@@ -1,5 +1,5 @@
 import { type ReactNode, useEffect, useMemo, useState } from "react"
-import { Activity01Icon, Add01Icon, BookOpen01Icon, ComputerIcon, CpuIcon, GitForkIcon, Globe02Icon, HardDriveIcon, Logout01Icon, RamMemoryIcon, Search01Icon, Settings01Icon, StopCircleIcon, UserCircleIcon, UserMultiple02Icon, WorkflowSquare01Icon } from "@hugeicons/core-free-icons"
+import { Activity01Icon, Add01Icon, BookOpen01Icon, ComputerIcon, CpuIcon, GitForkIcon, Globe02Icon, HardDriveIcon, Logout01Icon, RamMemoryIcon, Search01Icon, Settings01Icon, StopCircleIcon, UserCircleIcon, UserMultiple02Icon, ViewIcon, WorkflowSquare01Icon } from "@hugeicons/core-free-icons"
 import type { IconSvgElement } from "@hugeicons/react"
 import { Bar, Dot, Loading, Problem, useConfirm } from "@/components/bits"
 import { Dock } from "@/components/dock"
@@ -8,6 +8,7 @@ import { Logo } from "@/components/logo"
 import { Spark } from "@/components/spark"
 import { type Command, Palette } from "@/components/palette"
 import { ActionsProvider, OP_ICON, OPS, useActions } from "@/components/sandbox-actions"
+import { Button } from "@/components/ui/button"
 import { Toaster } from "@/components/ui/sonner"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { act, api, type Sandbox, Shown, type State, usePoll } from "@/lib/api"
@@ -20,7 +21,7 @@ import { SandboxPage } from "@/pages/sandbox"
 import { Sandboxes } from "@/pages/sandboxes"
 
 const NAV: [string, string, IconSvgElement][] = [["", "Sandboxes", ComputerIcon], ["orchestrator", "Orchestrators", WorkflowSquare01Icon], ["knowledge", "Knowledge", BookOpen01Icon], ["network", "Network", Globe02Icon], ["activity", "Activity", Activity01Icon], ["users", "Users", UserMultiple02Icon], ["settings", "Settings", Settings01Icon]]
-const ADMIN = ["network", "users", "settings"]
+const ADMIN = ["users"]
 const useNav = () => { const admin = useAdmin(); return useMemo(() => NAV.filter(([p]) => admin || !ADMIN.includes(p)), [admin]) }
 const signOut = () => api("POST", "/logout").finally(() => window.dispatchEvent(new Event("signed-out")))
 
@@ -31,9 +32,8 @@ const Tip = ({ label, children, side = "right" }: { label: ReactNode; children: 
 function Fleet({ cur, state }: { cur?: string; state: State }) {
   const waits = (s: Sandbox) => state.approvals.some((a) => a.status === "pending" && (a.by_id === s.id || a.args.sandbox_id === s.id))
   const orchs = state.sandboxes.filter((s) => s.role === "orchestrator"), boxes = state.sandboxes.filter((s) => s.role !== "orchestrator")
-  const me = useMe()
   const row = (s: Sandbox, inside = false) => <a key={s.id} href={`#/sandbox/${s.id}`} title={s.name} aria-current={cur === s.id ? "page" : undefined} className={cn("flex h-6 shrink-0 items-center gap-2 rounded-md pr-2 pl-3 text-xs text-muted-foreground outline-none hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-medium aria-[current=page]:text-foreground", inside && "pl-7")}>
-    <Dot s={s} /><span className="truncate">{s.name}</span><span className="sr-only">{s.status}</span>{s.user_id !== me.id && !inside && <span className="truncate text-[11px] text-muted-foreground/70">{state.users[s.user_id]}</span>}{waits(s) && <span className="ml-auto shrink-0 text-[11px] font-medium text-foreground">Waiting</span>}</a>
+    <Dot s={s} /><span className="truncate">{s.name}</span><span className="sr-only">{s.status}</span>{waits(s) && <span className="ml-auto shrink-0 text-[11px] font-medium text-foreground">Waiting</span>}</a>
   return <>{orchs.map((o) => <div key={o.id} className="contents">{row(o)}{boxes.filter((s) => s.owner === o.id).map((s) => row(s, true))}</div>)}{boxes.filter((s) => !orchs.some((o) => o.id === s.owner)).map((s) => row(s))}</>
 }
 
@@ -88,19 +88,19 @@ function Shell({ state, error }: { state: State; error: string | null }) {
     window.addEventListener("keydown", f); return () => window.removeEventListener("keydown", f)
   }, [])
   const [page = "", id] = route.split("/")
-  const waiting = state.approvals.filter((a) => a.status === "pending" && a.mine).length
-  useEffect(() => { document.title = waiting ? `(${waiting}) Thorfinn` : "Thorfinn" }, [waiting])
-  const stop = useMemo(() => () => ask({ title: "Stop all agents?", text: `${admin ? "Every running agent, also those of other users," : "Each of your running agents"} is interrupted and its goal is paused. The sandboxes keep running.`, label: "Stop all", go: () => act("Stop all agents", () => api("POST", "/stop-all")) }), [ask, admin])
+  const waiting = state.approvals.filter((a) => a.status === "pending" && a.mine && !a.whose).length, asked = state.approvals.filter((a) => a.status === "pending" && a.whose).length
+  useEffect(() => { const n = waiting + asked; document.title = n ? `(${n}) Thorfinn` : "Thorfinn" }, [waiting, asked])
+  const stop = useMemo(() => () => ask({ title: "Stop all agents?", text: "Each of your running agents is interrupted and its goal is paused. The sandboxes keep running.", label: "Stop all", go: () => act("Stop all agents", () => api("POST", "/stop-all")) }), [ask])
   const commands = useCommands(state, stop)
   const cur = state.sandboxes.find((s) => s.id === id), at = page === "sandbox" ? (cur?.role === "orchestrator" ? "orchestrator" : "") : page
-  const plain = page === "knowledge" ? <Knowledge ready={state.model_ready} /> : page === "account" ? <Account /> : page === "users" && admin ? <Users /> : page === "network" && admin ? <Network state={state} /> : page === "activity" ? <Activity state={state} /> : page === "settings" && admin ? <Settings state={state} /> : page === "sandbox" || page === "orchestrator" ? null : <Sandboxes state={state} />
+  const plain = page === "knowledge" ? <Knowledge ready={state.model_ready} /> : page === "account" ? <Account /> : page === "users" && admin ? <Users /> : page === "network" ? <Network state={state} /> : page === "activity" ? <Activity state={state} /> : page === "settings" ? <Settings state={state} /> : page === "sandbox" || page === "orchestrator" ? null : <Sandboxes state={state} />
   return (
     <>
       <nav className="flex shrink-0 gap-1 border-b bg-sidebar p-1 max-md:items-center md:w-12 md:flex-col md:border-r md:border-b-0 md:p-1.5 xl:w-44">
         <a href="#/" className="flex h-7 items-center gap-2 px-1.5 text-xs font-medium outline-none focus-visible:underline max-xl:justify-center max-xl:px-0 max-md:px-1"><Logo /><span className="max-xl:hidden">Thorfinn</span></a>
         <Tip label="Find anything, Ctrl K"><button aria-label="Find anything" onClick={() => setPalette(true)} className="flex h-7 items-center gap-2 rounded-md border bg-background px-2 text-xs text-muted-foreground outline-none hover:border-ring focus-visible:ring-2 focus-visible:ring-ring max-xl:justify-center max-xl:px-0 max-md:w-8 md:mb-1"><Icon of={Search01Icon} className="size-3.5" /><span className="max-xl:hidden">Find</span><kbd className="ml-auto font-sans text-[11px] max-xl:hidden">Ctrl K</kbd></button></Tip>
         {nav.map(([p, l, icon]) => { const link = <a href={`#/${p}`} aria-label={l} aria-current={at === p ? "page" : undefined} className="relative flex h-7 items-center gap-2 rounded-md px-2 text-xs text-foreground/75 outline-none hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-medium aria-[current=page]:text-foreground max-xl:justify-center max-xl:px-0 max-md:flex-1"><Icon of={icon} className="size-4" /><span className="max-xl:hidden">{l}</span>
-          {p === "orchestrator" && waiting > 0 && <span className="rounded-full bg-primary px-1.5 text-[11px] leading-4 text-primary-foreground max-xl:absolute max-xl:top-0 max-xl:right-0 max-xl:px-1 xl:ml-auto">{waiting}</span>}</a>; return <div key={p} className="max-md:flex-1">{link}</div> })}
+          {(p === "orchestrator" ? waiting : p === "network" ? asked : 0) > 0 && <span className="rounded-full bg-primary px-1.5 text-[11px] leading-4 text-primary-foreground max-xl:absolute max-xl:top-0 max-xl:right-0 max-xl:px-1 xl:ml-auto">{p === "network" ? asked : waiting}</span>}</a>; return <div key={p} className="max-md:flex-1">{link}</div> })}
         {state.sandboxes.length > 0 && <div className="mt-1 flex min-h-0 flex-col gap-px overflow-y-auto border-t p-0.5 pt-2 max-xl:hidden"><Fleet cur={id} state={state} /></div>}
         <div className="mt-auto flex flex-col gap-1 max-md:hidden"><Host h={state.host} />
           <div className="flex items-center gap-0.5 border-t pt-1 max-xl:flex-col"><Tip label={`Account of ${me.name}`}><a href="#/account" aria-label="Account" aria-current={page === "account" ? "page" : undefined} className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-xs text-foreground/75 outline-none hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:font-medium aria-[current=page]:text-foreground max-xl:w-full max-xl:flex-none max-xl:justify-center max-xl:px-0"><Icon of={UserCircleIcon} className="size-4" /><span className="truncate max-xl:hidden">{me.name}</span></a></Tip>
@@ -118,6 +118,11 @@ function Shell({ state, error }: { state: State; error: string | null }) {
   )
 }
 
+/** Always in sight while an admin looks at the panel as somebody else, because all they do is done as that user. */
+function LookingAs({ me }: { me: User }) {
+  return <div role="status" className="flex h-8 shrink-0 items-center gap-2 bg-primary px-3 text-xs text-primary-foreground"><Icon of={ViewIcon} className="size-3.5" /><span className="min-w-0 flex-1 truncate">You see and change everything as <span className="font-medium">{me.name}</span>.</span><Button size="sm" variant="secondary" onClick={() => act("Go back", () => api("POST", "/me/back")).then((ok) => { if (ok) { location.hash = "#/users"; location.reload() } })}>Back to {me.seen_by}</Button></div>
+}
+
 function Main() {
   const { data: state, error } = usePoll<State>("/state", 2000)
   if (!state) return <div className="m-auto w-64">{error ? <Problem>Cannot reach the panel: {error}</Problem> : <Loading />}</div>
@@ -133,5 +138,5 @@ export default function App() {
     window.addEventListener("signed-out", f)
     return () => { window.removeEventListener("signed-out", f); clearInterval(t) }
   }, [])
-  return <div className={cn("flex h-svh flex-col text-foreground md:flex-row")}>{me === undefined ? null : !me ? <SignIn done={load} /> : me.must_change ? <FirstPassword name={me.name} done={load} /> : <Me.Provider value={me}><Main key={me.id} /></Me.Provider>}<Toaster position="bottom-right" /></div>
+  return <div className="flex h-svh flex-col text-foreground">{me?.seen_by && <LookingAs me={me} />}<div className="flex min-h-0 flex-1 flex-col md:flex-row">{me === undefined ? null : !me ? <SignIn done={load} /> : me.must_change ? <FirstPassword name={me.name} done={load} /> : <Me.Provider value={me}><Main key={me.id} /></Me.Provider>}</div><Toaster position="bottom-right" /></div>
 }

@@ -1,5 +1,5 @@
 import { type FormEvent, type ReactNode, useState } from "react"
-import { Copy01Icon, Delete02Icon, Key01Icon, LaptopIcon, MoreHorizontalIcon, SquareLock02Icon, UserAdd01Icon, UserBlock01Icon, UserCheck01Icon, UserShield01Icon } from "@hugeicons/core-free-icons"
+import { Copy01Icon, Delete02Icon, Key01Icon, LaptopIcon, MoreHorizontalIcon, SquareLock02Icon, UserAdd01Icon, UserBlock01Icon, UserCheck01Icon, UserShield01Icon, ViewIcon } from "@hugeicons/core-free-icons"
 import { Bar, Field, Loading, Page, Problem, Row, Section, useConfirm } from "@/components/bits"
 import { Icon, IconButton } from "@/components/icon"
 import { Logo } from "@/components/logo"
@@ -58,14 +58,14 @@ const Use = ({ label, used, max, unit = "" }: { label: string; used: number; max
 export function Account() {
   const me = useMe()
   const p = usePassword(() => location.reload())      // open chats get a new address
-  const { data } = usePoll<{ current: boolean; created_at: number; seen_at: number; agent: string }[]>("/me/logins", 10_000)
+  const { data } = usePoll<{ current: boolean; created_at: number; seen_at: number; agent: string }[]>(me.seen_by ? null : "/me/logins", 10_000)
   return (
     <Page title="Account" hint={`${me.name}, ${me.role}`}>
       <div className="flex max-w-3xl flex-col gap-6">
         {me.role === "user" && <Section title="Your share of the server"><Use label="Sandboxes" used={me.sandboxes} max={me.max_sandboxes} /><Use label="Memory in use" used={me.mem_gb} max={me.max_mem_gb} unit=" GB" /><Use label="Disk" used={me.disk_gb} max={me.max_disk_gb} unit=" GB" /></Section>}
-        <Section title="Password" info="Changing it signs you out everywhere else."><form className="flex w-64 flex-col gap-2.5" onSubmit={(e) => { e.preventDefault(); p.go() }}><input hidden readOnly autoComplete="username" value={me.name} />{p.fields(false)}<span role="alert" className="min-h-4 text-[11px] text-destructive">{p.err}</span><div>{p.button}</div></form></Section>
+        {!me.seen_by && <><Section title="Password" info="Changing it signs you out everywhere else."><form className="flex w-64 flex-col gap-2.5" onSubmit={(e) => { e.preventDefault(); p.go() }}><input hidden readOnly autoComplete="username" value={me.name} />{p.fields(false)}<span role="alert" className="min-h-4 text-[11px] text-destructive">{p.err}</span><div>{p.button}</div></form></Section>
         <Section title="Signed in">{!data ? <Loading rows={2} /> : <div className="w-full max-w-xl divide-y rounded-lg border text-xs">{data.map((l, i) => <div key={i} className="flex h-8 items-center gap-2 px-2.5"><Icon of={LaptopIcon} className="size-3.5 text-muted-foreground" /><span className="flex-1 truncate" title={l.agent}>{device(l.agent)}</span>{l.current && <Badge variant="secondary">This one</Badge>}<span className="meta" title={exact(l.seen_at)}>{ago(l.seen_at)}</span></div>)}</div>}
-          {data && data.length > 1 && <div><Button variant="outline" onClick={() => act("Sign out everywhere else", () => api("POST", "/me/sign-out-others")).then(() => location.reload())}>Sign out everywhere else</Button></div>}</Section>
+          {data && data.length > 1 && <div><Button variant="outline" onClick={() => act("Sign out everywhere else", () => api("POST", "/me/sign-out-others")).then(() => location.reload())}>Sign out everywhere else</Button></div>}</Section></>}
       </div>
     </Page>
   )
@@ -86,7 +86,7 @@ function AddUser({ close, given }: { close: () => void; given: (name: string, pa
     <form className="flex flex-col gap-3" onSubmit={async (e) => { e.preventDefault(); setBusy(true); if (!await act("Add user", async () => { const r = await api<{ user: User; password: string }>("POST", "/users", f); given(r.user.name, r.password) })) setBusy(false) }}>
       <div className="grid grid-cols-[1fr_8rem] gap-2"><Field label="Name"><Input autoFocus required pattern="[a-z][a-z0-9._\-]+" title="Small letters, digits and . _ -" maxLength={32} value={f.name} onChange={(e) => setF({ ...f, name: e.target.value.toLowerCase() })} /></Field>
         <Field label="Role"><NativeSelect className="w-full" value={f.role} onChange={(e) => setF({ ...f, role: e.target.value })}><O value="user">User</O><O value="admin">Admin</O></NativeSelect></Field></div>
-      <p className="text-xs text-muted-foreground">{f.role === "admin" ? "Sees and controls everything, including other people's sandboxes, keys and settings." : "Has their own sandboxes, orchestrators and knowledge, within limits. Sees nothing of others."}</p>
+      <p className="text-xs text-muted-foreground">{f.role === "admin" ? "Also manages users, public addresses and server-wide rules, and can view the panel as any user." : "Has their own sandboxes, knowledge, model providers and settings, within limits. Sees nothing of others."}</p>
       <DialogFooter><Button type="button" variant="outline" onClick={close}>Cancel</Button><Button type="submit" disabled={busy}>Add</Button></DialogFooter></form></DialogContent></Dialog>
 }
 
@@ -97,7 +97,7 @@ function Limits({ u, close }: { u: User; close: () => void }) {
     <DialogHeader><DialogTitle>Limits of {u.name}</DialogTitle></DialogHeader>
     <form className="flex flex-col gap-3" onSubmit={async (e) => { e.preventDefault(); if (await act("Save limits", () => api("PATCH", `/users/${u.id}`, f))) close() }}>
       <div className="grid grid-cols-3 gap-2">{num("max_sandboxes", "Sandboxes")}{num("max_mem_gb", "Running memory, GB")}{num("max_disk_gb", "Disk, GB")}</div>
-      <label className="flex items-center gap-1.5 text-xs"><Checkbox checked={f.shared_model} onCheckedChange={(v) => setF({ ...f, shared_model: v === true })} />May use the shared model. The key stays on the server.</label>
+      <label className="flex items-center gap-1.5 text-xs"><Checkbox checked={f.shared_model} onCheckedChange={(v) => setF({ ...f, shared_model: v === true })} />May use the model providers of the admins. The keys stay on the server, but it costs the admins' money.</label>
       <DialogFooter><Button type="button" variant="outline" onClick={close}>Cancel</Button><Button type="submit">Save</Button></DialogFooter></form></DialogContent></Dialog>
 }
 
@@ -124,19 +124,20 @@ export function Users() {
   return (
     <Page title="Users" hint={data && `${data.length}`} actions={<Button onClick={() => setAdding(true)}><Icon of={UserAdd01Icon} />Add user</Button>}>
       {error && <Problem>{error}</Problem>}{!data && !error && <Loading />}
-      {data && <div className="overflow-hidden rounded-lg border"><Table><TableHeader><TableRow className="hover:bg-transparent"><TableHead>Name</TableHead><TableHead>Role</TableHead><TableHead>Sandboxes</TableHead><TableHead>Running memory</TableHead><TableHead>Disk</TableHead><TableHead>Shared model</TableHead><TableHead>SSH keys</TableHead><TableHead className="w-full">Last seen</TableHead><TableHead /></TableRow></TableHeader>
+      {data && <div className="overflow-hidden rounded-lg border"><Table><TableHeader><TableRow className="hover:bg-transparent"><TableHead>Name</TableHead><TableHead>Role</TableHead><TableHead>Sandboxes</TableHead><TableHead>Running memory</TableHead><TableHead>Disk</TableHead><TableHead>Admins' models</TableHead><TableHead>SSH keys</TableHead><TableHead className="w-full">Last seen</TableHead><TableHead /></TableRow></TableHeader>
         <TableBody>{data.map((u) => { const cap = (n: number) => (u.role === "admin" ? null : n); return <TableRow key={u.id} className="h-9" data-user={u.name}>
           <TableCell><span className="flex items-center gap-2"><span className={u.disabled ? "text-muted-foreground line-through" : "font-medium"}>{u.name}</span>{u.id === me.id && <Badge variant="secondary">You</Badge>}{u.disabled ? <Badge variant="outline">Off</Badge> : u.must_change && <Badge variant="outline">Not signed in yet</Badge>}</span></TableCell>
           <TableCell>{u.role === "admin" ? <Badge>Admin</Badge> : <Badge variant="secondary">User</Badge>}</TableCell>
           <TableCell><Share used={u.sandboxes} max={cap(u.max_sandboxes)} /></TableCell><TableCell><Share used={u.mem_gb} max={cap(u.max_mem_gb)} unit=" GB" /></TableCell><TableCell><Share used={u.disk_gb} max={cap(u.max_disk_gb)} unit=" GB" /></TableCell>
-          <TableCell className="text-muted-foreground">{u.role === "admin" || u.shared_model ? "Yes" : "No"}</TableCell><TableCell className="text-muted-foreground tabular-nums">{u.keys.length || "None"}</TableCell><TableCell className="text-muted-foreground">{ago(u.seen_at)}</TableCell>
+          <TableCell className="text-muted-foreground">{u.role === "admin" ? "" : u.shared_model ? "Yes" : "No"}</TableCell><TableCell className="text-muted-foreground tabular-nums">{u.keys.length || "None"}</TableCell><TableCell className="text-muted-foreground">{ago(u.seen_at)}</TableCell>
           <TableCell><DropdownMenu><DropdownMenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label={`More for ${u.name}`} />}><Icon of={MoreHorizontalIcon} /></DropdownMenuTrigger><DropdownMenuContent align="end">
+            {u.id !== me.id && <DropdownMenuItem onClick={() => ask({ title: `View the panel as ${u.name}?`, text: "You see their sandboxes, knowledge and settings, and what you do is done as them. Both of you find it in Activity.", label: "View as", calm: true, go: () => act("View as user", () => api("POST", `/users/${u.id}/look`)).then((ok) => { if (ok) { location.hash = "#/"; location.reload() } }) })}><Icon of={ViewIcon} />View as {u.name}</DropdownMenuItem>}
             <DropdownMenuItem onClick={() => setBox({ kind: "keys", id: u.id })}><Icon of={Key01Icon} />SSH keys</DropdownMenuItem>
             {u.role === "user" && <DropdownMenuItem onClick={() => setBox({ kind: "limits", id: u.id })}><Icon of={SquareLock02Icon} />Limits</DropdownMenuItem>}
             {u.id !== me.id && <><DropdownMenuItem onClick={() => ask({ title: `Give ${u.name} a new password?`, text: "They are signed out everywhere, and choose their own at the next sign-in.", label: "New password", calm: true, go: () => act("New password", async () => setGiven({ name: u.name, ...(await api<{ password: string }>("POST", `/users/${u.id}/reset`)) })) })}><Icon of={SquareLock02Icon} />New password</DropdownMenuItem>
-              <DropdownMenuItem onClick={() => ask(u.role === "admin" ? { title: `Make ${u.name} a normal user?`, text: "They keep their sandboxes, and lose sight of everything else. They may have read shared keys while they were an admin, so consider changing those.", label: "Make user", go: () => patch(u, "Change role", { role: "user" }) } : { title: `Make ${u.name} an admin?`, text: "They can then see and control everything, including shared keys and other people's sandboxes.", label: "Make admin", go: () => patch(u, "Change role", { role: "admin" }) })}><Icon of={UserShield01Icon} />{u.role === "admin" ? "Make user" : "Make admin"}</DropdownMenuItem>
+              <DropdownMenuItem onClick={() => ask(u.role === "admin" ? { title: `Make ${u.name} a normal user?`, text: "They keep what is theirs, and can no longer manage users or the server.", label: "Make user", go: () => patch(u, "Change role", { role: "user" }) } : { title: `Make ${u.name} an admin?`, text: "They can then manage users and the server, and view the panel as anybody, you included.", label: "Make admin", go: () => patch(u, "Change role", { role: "admin" }) })}><Icon of={UserShield01Icon} />{u.role === "admin" ? "Make user" : "Make admin"}</DropdownMenuItem>
               <DropdownMenuSeparator />
-              {u.disabled ? <DropdownMenuItem onClick={() => patch(u, "Turn on", { disabled: false })}><Icon of={UserCheck01Icon} />Turn on</DropdownMenuItem> : <DropdownMenuItem onClick={() => ask({ title: `Turn off ${u.name}?`, text: "They are signed out and cannot come back until you turn them on. Their sandboxes keep running, without the shared model.", label: "Turn off", go: () => patch(u, "Turn off", { disabled: true }) })}><Icon of={UserBlock01Icon} />Turn off</DropdownMenuItem>}
+              {u.disabled ? <DropdownMenuItem onClick={() => patch(u, "Turn on", { disabled: false })}><Icon of={UserCheck01Icon} />Turn on</DropdownMenuItem> : <DropdownMenuItem onClick={() => ask({ title: `Turn off ${u.name}?`, text: "They are signed out and cannot come back until you turn them on. Their sandboxes keep running, without a model.", label: "Turn off", go: () => patch(u, "Turn off", { disabled: true }) })}><Icon of={UserBlock01Icon} />Turn off</DropdownMenuItem>}
               {u.role === "user" && <DropdownMenuItem variant="destructive" onClick={() => ask({ title: `Remove ${u.name}?`, text: `${u.sandboxes ? `Their ${u.sandboxes === 1 ? "sandbox is" : `${u.sandboxes} sandboxes are`} deleted, with snapshots and templates. ` : ""}Their knowledge becomes yours. To keep everything, turn them off instead.`, label: "Remove", go: () => act("Remove user", () => api("DELETE", `/users/${u.id}`)) })}><Icon of={Delete02Icon} />Remove</DropdownMenuItem>}</>}
           </DropdownMenuContent></DropdownMenu></TableCell></TableRow> })}</TableBody></Table></div>}
       {adding && <AddUser close={() => setAdding(false)} given={(name, password) => { setAdding(false); setGiven({ name, password }) }} />}{given && <Given {...given} close={() => setGiven(null)} />}

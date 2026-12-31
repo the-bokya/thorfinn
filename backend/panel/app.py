@@ -17,11 +17,12 @@ WEB = os.path.join(os.path.dirname(__file__), "..", "..", "web", "dist")
 
 
 def catch_up():
-    """After a restart, load the model list and send current settings. Sandboxes ignore what they already have."""
-    try:
-        models("global")
-    except Exception as e:
-        print("model list", repr(e), flush=True)
+    """After a restart, load the model lists and send current settings. Sandboxes ignore what they already have."""
+    for u in db.q("select id from users where disabled=0"):
+        try:
+            providers.offer(u["id"])
+        except Exception as e:
+            print("model list", repr(e), flush=True)
     vms.push_metadata()
 
 
@@ -74,13 +75,16 @@ async def life(_):
     await t
 
 
-# Who may call what. A route that is not named here is for admins only, so a new one is closed until somebody thinks about it.
+# Who may call what. Everybody, admins too, only reaches what is theirs: an admin looks at the things of a user as that user. A route that is not named here is for admins only, so a new one is closed until somebody thinks about it.
 # MINE: the path has the id of a sandbox, which must be theirs. ANY: the handler itself keeps to what is theirs.
 OPEN = {"login", "index"}
-MINE = {"edit", "operate", "delete", "fork", "snapshots", "snap", "restore", "execute", "put_file", "set_owner", "opencode_address", "net_seen", "agent", "agent_prompt", "agent_stop"}
+MINE = {"edit", "operate", "delete", "fork", "snapshots", "snap", "restore", "execute", "put_file", "set_owner", "opencode_address", "net_seen", "agent", "agent_prompt", "agent_stop",
+        "get_alerts", "put_alerts", "test_alerts", "alert_now"}
 ANY = {"me", "logout", "my_password", "my_logins", "sign_out_others", "state", "create", "unsnap", "events", "scope", "put_scope", "models", "pick_model", "network", "put_policy", "orch", "stop_all", "put_auto", "approve",
-       "knowledge", "filters", "tag", "boxes", "add_box", "del_box", "move", "forget", "live_view", "chains", "chain", "generate", "views", "save_view", "del_view"}
+       "knowledge", "filters", "tag", "boxes", "add_box", "del_box", "move", "forget", "live_view", "chains", "chain", "generate", "views", "save_view", "del_view", "list_providers", "add_provider", "change_provider", "remove_provider",
+       "telegram", "put_telegram", "telegram_chats", "settings", "put_settings", "put_classifier", "try_classifier", "laya_state", "laya_learn", "look_back"}
 FIRST = {"me", "logout", "my_password"}      # all that works until a first password is changed
+SELF = {"my_password", "my_logins", "sign_out_others", "look_as"}      # not while somebody looks at the panel as another user
 
 
 async def gate(c: HTTPConnection):
@@ -93,11 +97,12 @@ async def gate(c: HTTPConnection):
         raise HTTPException(401, "Sign in first")
     if u["must_change"] and name not in FIRST:
         raise HTTPException(403, "Choose a new password first")
-    if u["role"] == "admin" or name in ANY:
-        return
-    if name not in MINE:
+    if u.get("admin") and name in SELF:
+        raise HTTPException(403, "Go back to your own account first")
+    if name in MINE:
+        own(c.path_params["sid"])
+    elif name not in ANY and u["role"] != "admin":
         raise HTTPException(403, "Only an admin can do this")
-    own(c.path_params["sid"])
 
 
 def own(sid):
@@ -188,7 +193,7 @@ def login(b: Login, req: Request):
 
 @app.post("/api/logout")
 def logout():
-    users.leave(db.me.get()["login"], db.me.get()["id"])
+    users.leave(db.me.get()["login"], users.real(db.me.get()))
     r = JSONResponse({"ok": True})
     r.delete_cookie(users.COOKIE, httponly=True, samesite="strict", path="/")
     return r
@@ -196,7 +201,21 @@ def logout():
 
 @app.get("/api/me")
 def me():
-    return users.view(users.get(db.me.get()["id"]))
+    u = db.me.get()
+    return {**users.view(users.get(u["id"])), **({"must_change": False, "seen_by": u["admin"]["name"]} if u.get("admin") else {})}
+
+
+@app.post("/api/users/{uid}/look")
+def look_as(uid: int):
+    """An admin sees and does everything as this user, until they go back."""
+    users.look_as(uid)
+    return {"ok": True}
+
+
+@app.post("/api/me/back")
+def look_back():
+    users.look_as(None)
+    return {"ok": True}
 
 
 class Password(BaseModel):
@@ -256,8 +275,7 @@ def change_user(uid: int, b: ChangeUser):
     if uid == db.me.get()["id"] and (b.role == "user" or b.disabled):
         raise vms.Problem("You cannot take this away from yourself. Ask another admin")
     if users.change(uid, **{k: int(v) if isinstance(v, bool) else v for k, v in b.model_dump().items()}):
-        for s in db.q("select id from sandboxes where user_id=?", uid):
-            vms.push_metadata(s["id"])
+        vms.push_metadata(uid=uid)
     return users.view(users.get(uid))
 
 
@@ -304,18 +322,19 @@ def remove_user(uid: int):
 def state():
     mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
     st = os.statvfs(config.POOL)
-    u, uid = db.me.get(), db.uid()
-    boxes = db.q("select * from sandboxes where ? is null or user_id=? order by created_at", uid, uid)
-    mine = {s["id"] for s in boxes}
-    asks = [a for a in db.q("select * from approvals order by status!='pending', id desc limit ?", 50 if uid is None else 1000) if uid is None or (a["by_id"] or json.loads(a["args"]).get("sandbox_id")) in mine][:50]
+    uid = db.uid()
+    boxes = db.q("select * from sandboxes where user_id=? order by created_at", uid)
+    # Admins also see what only they can allow, such as a port for the agent of a user.
+    asks = [{**a, "whose": o} for a in db.q("select * from approvals order by status!='pending', id desc limit 1000") if (o := actions.approval_user(a)) == uid or o and db.admin() and a["action"] in actions.ADMIN_DECIDES and a["status"] == "pending"][:50]
+    names = {r["id"]: r["name"] for r in db.q("select id, name from users")}
+    at = lambda a: (db.one("select name from sandboxes where id=?", json.loads(a["args"]).get("sandbox_id")) or {}).get("name")
     return {"sandboxes": [actions.view(s) for s in boxes],
-            "templates": db.q("select id, name, disk_gib, created_at from snapshots where is_template=1 and user_id=? order by created_at", u["id"]),
-            "approvals": [{**a, "args": json.loads(a["args"]), "mine": actions.may_decide(a, u["id"])} for a in asks],
-            "users": {r["id"]: r["name"] for r in db.q("select id, name from users")} if uid is None else {u["id"]: u["name"]},
+            "templates": db.q("select id, name, disk_gib, created_at from snapshots where is_template=1 and user_id=? order by created_at", uid),
+            "approvals": [{**a, "args": json.loads(a["args"]), "mine": actions.may_decide(a, uid), "whose": names.get(a["whose"]) if a["whose"] != uid else None, "sandbox_name": at(a)} for a in asks],
             "host": {"mem_total": mem["MemTotal"] // 1024, "mem_free": mem["MemAvailable"] // 1024, "disk_total": st.f_blocks * st.f_frsize >> 30,
                      "disk_free": st.f_bavail * st.f_frsize >> 30, "cpus": os.cpu_count(), "cpu": stats.host, "cpu_history": list(stats.past)},
-            "auto": actions.auto(u["id"]),
-            "model_ready": bool(providers.shared()) and (uid is None or bool(u["shared_model"]))}
+            "auto": actions.auto(uid),
+            "model_ready": bool(providers.shared(uid))}
 
 
 class Create(BaseModel):
@@ -422,7 +441,7 @@ def unsnap(x: str):
 def events(sandbox_id: str | None = None, limit: int = 100):
     uid = db.uid()
     return [{**e, "detail": json.loads(e["detail"])} for e in db.q(
-        f"select e.*, s.name sandbox_name from events e left join sandboxes s on s.id=e.sandbox_id where (? is null or e.sandbox_id=?) and (? is null or e.user_id=?) order by e.id desc limit ?", sandbox_id, sandbox_id, uid, uid, max(1, min(limit, 500)))]
+        f"select e.*, s.name sandbox_name from events e left join sandboxes s on s.id=e.sandbox_id where (? is null or e.sandbox_id=?) and (e.user_id=? or ? and e.user_id is null) order by e.id desc limit ?", sandbox_id, sandbox_id, uid, db.admin(), max(1, min(limit, 500)))]
 
 
 class Cmd(BaseModel):
@@ -483,10 +502,10 @@ def set_owner(sid: str, b: Owner):
 async def terminal(ws: WebSocket, sid: str, cols: int = 80, rows: int = 24):
     u = await asyncio.to_thread(users.signed_in, ws.cookies.get(users.COOKIE)) if local(ws.headers) and ws.headers.get("origin") else None
     s = await asyncio.to_thread(db.one, "select user_id from sandboxes where id=?", sid) if u and not u["must_change"] else None
-    if not s or (u["role"] != "admin" and s["user_id"] != u["id"]):
+    if not s or s["user_id"] != u["id"]:
         return await ws.close(4401)
     await ws.accept()
-    with front.serving(u["id"]):
+    with front.serving(users.real(u)):
         await _terminal(ws, sid, max(1, min(cols, 1000)), max(1, min(rows, 1000)))
 
 
@@ -527,11 +546,11 @@ def _env(env):
 
 
 def _scope(name):
+    """The name it is saved under. "global" and "orchestrator" are those of whoever asks."""
     kind, _, x = name.partition(":")
-    uid = db.uid()
-    if uid is not None and not (kind == "sandbox" and own(x) or kind == "template" and db.one("select 1 from snapshots where id=? and user_id=?", x, uid)):
-        raise HTTPException(403, "Only an admin can do this")
-    if not (name in ("global", "orchestrator") or (kind == "sandbox" and vms.get(x)) or (kind == "template" and db.one("select 1 from snapshots where id=? and is_template=1", x))):
+    if name in ("global", "orchestrator"):
+        return f"{name}:{db.uid()}"
+    if not (kind == "sandbox" and own(x) or kind == "template" and db.one("select 1 from snapshots where id=? and is_template=1 and user_id=?", x, db.uid())):
         raise vms.Problem("No such scope")
     return name
 
@@ -547,15 +566,17 @@ class Scope(BaseModel):
 
 @app.get("/api/scopes/{name}")
 def scope(name: str):
-    s = vms.scope(_scope(name))
+    key = _scope(name)
+    s = vms.scope(key)
     return {"prompt": s["prompt"], "env": {k: MASK + v[-4:] if len(v) > 12 else MASK for k, v in s["env"].items()},
             "model": {**s["model"], **({"api_key": MASK + s["model"]["api_key"][-4:]} if s["model"].get("api_key") else {})},
-            "history": db.q("select id, prompt, created_at from prompt_history where scope=? order by id desc limit 30", name)}
+            "history": db.q("select id, prompt, created_at from prompt_history where scope=? order by id desc limit 30", key)}
 
 
 @app.put("/api/scopes/{name}")
 def put_scope(name: str, b: Scope):
-    old = vms.scope(_scope(name))
+    key = _scope(name)
+    old = vms.scope(key)
     env, model = b.env, b.model
     if env is not None:
         _env(env)
@@ -571,22 +592,20 @@ def put_scope(name: str, b: Scope):
             raise vms.Problem("Give the address that this key is for")
         if model.get("api_key") and model["api_key"] == old["model"].get("api_key") and model["base_url"] != old["model"].get("base_url"):
             raise vms.Problem("Enter the key again to use another address")
-    failed = vms.set_scope(name, b.prompt, env, model)
+    failed = vms.set_scope(key, b.prompt, env, model)
     db.event("user", "changed prompt or keys", name[8:] if name.startswith("sandbox:") else None, scope=name)
     return {"ok": True, "failed": failed}
 
 
 @app.get("/api/models")
 def models(scope: str = "global"):
-    """The shared models, of all providers. For a sandbox with an address of its own, only the name that is set."""
-    m = vms.scope(_scope(scope) if scope != "global" else scope)["model"]
+    """The models of all providers. For a sandbox with an address of its own, only the name that is set."""
+    uid = db.uid()
+    m = vms.scope(_scope(scope))["model"]
     if scope not in ("global", "orchestrator") and m.get("base_url"):       # nothing is fetched from an address set on a sandbox
         return {"models": [], "current": m.get("name", ""), "failed": {}}
-    current = providers.shared(m.get("name"), scope == "orchestrator").get("ref", "")
-    if db.uid() is not None and not db.me.get()["shared_model"]:
-        return {"models": [], "current": current, "failed": {}}
-    out, failed = providers.offer()
-    return {"models": out, "current": current, "failed": failed if db.uid() is None else {}}
+    out, failed = providers.offer(uid)
+    return {"models": out, "current": providers.shared(uid, m.get("name"), scope == "orchestrator").get("ref", ""), "failed": {p["id"]: failed[p["id"]] for p in providers.of(uid) if p["id"] in failed}}
 
 
 class Provider(BaseModel):
@@ -598,27 +617,28 @@ class Provider(BaseModel):
 
 @app.get("/api/providers")
 def list_providers():
-    return [{**p, "api_key": MASK + p["api_key"][-4:] if len(p["api_key"]) > 12 else MASK if p["api_key"] else ""} for p in providers.every()]
+    return [{**{k: p[k] for k in ("id", "name", "base_url", "models")}, "api_key": MASK + p["api_key"][-4:] if len(p["api_key"]) > 12 else MASK if p["api_key"] else ""} for p in providers.of(db.uid())]
 
 
 @app.post("/api/providers")
 def add_provider(b: Provider):
-    pid = providers.add(b.name, b.base_url, b.api_key or "", b.models)
-    providers.offer()
+    pid = providers.add(db.uid(), b.name, b.base_url, b.api_key or "", b.models)
+    providers.offer(db.uid())
     return {"id": pid}
 
 
 @app.put("/api/providers/{pid}")
 def change_provider(pid: str, b: Provider):
-    providers.change(pid, b.name, b.base_url, b.api_key, b.models)
-    providers.offer()
+    providers.change(db.uid(), pid, b.name, b.base_url, b.api_key, b.models)
+    providers.offer(db.uid())
     return {"ok": True}
 
 
 @app.delete("/api/providers/{pid}")
 def remove_provider(pid: str):
-    providers.remove(pid)
-    return {"ok": True, "failed": vms.push_metadata()}
+    providers.remove(pid, db.uid())
+    vms.push_metadata()          # others may have used it
+    return {"ok": True}
 
 
 class Pick(BaseModel):
@@ -627,8 +647,9 @@ class Pick(BaseModel):
 
 @app.put("/api/models/{scope}")
 def pick_model(scope: str, b: Pick):
-    old = vms.scope(_scope(scope))["model"]
-    failed = vms.set_scope(scope, model={**old, "name": b.name})
+    key = _scope(scope)
+    old = vms.scope(key)["model"]
+    failed = vms.set_scope(key, model={**old, "name": b.name})
     db.event("user", "changed model", scope[8:] if scope.startswith("sandbox:") else None, model=b.name or "same as Settings")
     return {"ok": True, "failed": failed}
 
@@ -642,17 +663,18 @@ def opencode_address(sid: str):
             latest = mail.home(s)       # started in the chat itself
         except Exception:
             pass
-    return {"host": front.host(sid, users.get(db.me.get()["id"])), "session": s["session_id"], "latest": latest}
+    return {"host": front.host(sid, users.get(users.real(db.me.get()))), "session": s["session_id"], "latest": latest}
 
 
 # ---- network --------------------------------------------------------------------------------------------------
 
 @app.get("/api/network")
 def network():
-    uid = db.uid()
-    return {"main_ip": config.MAIN_IP, "ips": db.q("select * from ips order by addr") if uid is None else [], "global_policy": net.global_policy().model_dump(),
-            "default_policy": Policy(**(db.setting("default_policy") or {})).model_dump(),
-            "exposures": [{**e, "sources": json.loads(e["sources"])} for e in db.q("select e.* from exposures e join sandboxes s on s.id=e.sandbox_id where ? is null or s.user_id=? order by e.id", uid, uid)]}
+    """The addresses belong to the server, so admins see who has which."""
+    uid, admin = db.uid(), db.admin()
+    return {"main_ip": config.MAIN_IP, "ips": db.q("select * from ips order by addr") if admin else [], "global_policy": net.global_policy().model_dump(),
+            "default_policy": Policy(**(db.setting(f"default_policy:{uid}") or {})).model_dump(),
+            "exposures": [{**e, "sources": json.loads(e["sources"])} for e in db.q("select e.*, s.name sandbox_name, u.name user_name from exposures e join sandboxes s on s.id=e.sandbox_id join users u on u.id=s.user_id where ? or s.user_id=? order by e.id", admin, uid)]}
 
 
 @app.get("/api/network/{sid}/seen")
@@ -662,13 +684,15 @@ def net_seen(sid: str):
 
 @app.put("/api/network/policy/{target}")
 def put_policy(target: str, b: Policy):
-    if db.uid() is not None:
-        own(target)
     if target == "global":
+        if not db.admin():
+            raise HTTPException(403, "Only an admin can do this")
         actions.set_global_policy(b)
     elif target == "default":
-        db.set_setting("default_policy", b.model_dump())
+        db.set_setting(f"default_policy:{db.uid()}", b.model_dump())
+        vms.push_metadata(uid=db.uid())      # orchestrators are told
     else:
+        own(target)
         actions.set_policy(target, b)
     return {"ok": True}
 
@@ -771,18 +795,17 @@ def orch(b: NewOrchestrator | None = None):
 
 @app.post("/api/stop-all")
 def stop_all():
-    """Stop every agent at once, orchestrator first. A user stops their own."""
+    """Stop all of your agents at once, orchestrators first."""
     n, failed, uid = 0, [], db.uid()
     mail.clear(uid)
-    for s in db.q("select * from sandboxes where status='running' and (? is null or user_id=?) order by role='orchestrator' desc", uid, uid):
+    for s in db.q("select * from sandboxes where status='running' and user_id=? order by role='orchestrator' desc", uid):
         try:
             n += bool(mail.active(s))
             actions.interrupt(s["id"])
         except Exception:
             failed.append(s["name"])
     mail.clear(uid)
-    if uid is None:
-        alerts.stop_all()
+    alerts.stop_all(uid)
     return {"stopped": n, "failed": failed}
 
 
@@ -792,19 +815,19 @@ class Bot(BaseModel):
 
 @app.get("/api/telegram")
 def telegram():
-    return alerts.bot()
+    return alerts.bot(db.uid())
 
 
 @app.put("/api/telegram")
 def put_telegram(b: Bot):
-    name = alerts.set_bot(b.token.strip())
+    name = alerts.set_bot(db.uid(), b.token.strip())
     db.event("user", "changed Telegram bot", None, bot=name or "removed")
-    return alerts.bot()
+    return alerts.bot(db.uid())
 
 
 @app.get("/api/telegram/chats")
 def telegram_chats():
-    return alerts.chats()
+    return alerts.chats(db.uid())
 
 
 class Alerts(BaseModel):
@@ -860,8 +883,8 @@ class Decision(BaseModel):
 
 @app.post("/api/approvals/{i}")
 def approve(i: int, b: Decision):
-    a, uid = db.one("select * from approvals where id=?", i), db.me.get()["id"]
-    if not a or db.uid() not in (None, actions.approval_user(a)):
+    a, uid = db.one("select * from approvals where id=?", i), db.uid()
+    if not a or actions.approval_user(a) != uid and not actions.may_decide(a, uid):
         raise vms.Problem("No such request")
     if b.approve and not actions.may_decide(a, uid):
         raise HTTPException(403, "Only an admin can approve this")
@@ -929,14 +952,14 @@ def move(b: Move):
     if b.box and (not to or uid not in (None, to["user_id"])):
         raise vms.Problem("No such box")
     who = to["user_id"] if to else uid        # entries stay with the user they belong to
-    n = sum(db.ex("update knowledge set box=? where id=? and (? is null or user_id=?)", b.box or None, i, who, who).rowcount for i in b.ids)
+    n = sum(db.ex("update knowledge set box=? where id=? and user_id=?", b.box or None, i, who).rowcount for i in b.ids)
     db.event("user", "move knowledge", None, entries=n, box=b.box)
     return {"moved": n}
 
 
 @app.delete("/api/knowledge/{i}")
 def forget(i: int):
-    db.ex("delete from knowledge where id=? and (? is null or user_id=?)", i, db.uid(), db.uid())
+    db.ex("delete from knowledge where id=? and user_id=?", i, db.uid())
     return {"ok": True}
 
 
@@ -972,9 +995,8 @@ def chain(name: str):
 
 @app.post("/api/views/generate")
 async def generate(b: Ask):
-    m, uid = providers.shared(), db.uid()
-    if not db.me.get()["shared_model"] and uid is not None:
-        raise vms.Problem("An admin has not given you the shared model, which draws views")
+    uid = db.uid()
+    m = providers.shared(uid)
     if not m:
         raise vms.Problem("Choose a model in Settings first")
     # What shares most words with the question comes first, then the newest.
@@ -1041,8 +1063,8 @@ def del_view(i: int):
 
 @app.get("/api/settings")
 def settings():
-    c = classifier.config()
-    return {"orchestrator_max": db.setting("orchestrator_max", 10), "classifier": {**c, "key": MASK + c["key"][-4:] if c["key"] else ""}, "classifier_actions": classifier.ACTIONS}
+    c = classifier.config(db.uid())
+    return {"orchestrator_max": db.setting(f"orchestrator_max:{db.uid()}", 10), "classifier": {**c, "key": MASK + c["key"][-4:] if c["key"] else ""}, "classifier_actions": classifier.ACTIONS}
 
 
 class Classifier(BaseModel):
@@ -1060,13 +1082,18 @@ class Classifier(BaseModel):
 def put_classifier(b: Classifier):
     if b.mode == "http" and not (b.url.startswith("https://") or b.url.startswith("http://127.0.0.1")):
         raise vms.Problem("The classifier address must start with https:// (or be http://127.0.0.1 on this server)")
+    uid, old = db.uid(), classifier.config(db.uid())
+    if b.mode == "http" and not db.admin():
+        providers.outside(b.url)
     if b.key.startswith(MASK):
-        b.key = classifier.config()["key"]
-    db.set_setting("classifier", b.model_dump())
+        if b.url != old["url"]:
+            raise vms.Problem("Enter the key again to use another address")
+        b.key = old["key"]
+    db.set_setting(f"classifier:{uid}", b.model_dump())
     db.event("user", "changed classifier", mode=b.mode, actions=b.actions)
     if b.mode == "laya":
-        classifier.laya_status(start=True)
-    return {"ok": True, "failed": vms.push_metadata()}
+        classifier.laya_status(uid, start=True)
+    return {"ok": True, "failed": vms.push_metadata(uid=uid)}
 
 
 class Try(BaseModel):
@@ -1076,21 +1103,21 @@ class Try(BaseModel):
 
 @app.get("/api/classifier/laya")
 def laya_state():
-    return classifier.laya_status()
+    return classifier.laya_status(db.uid())
 
 
 @app.post("/api/classifier/laya/learn")
 def laya_learn():
-    return classifier.laya_status(start=True, again=True)
+    return classifier.laya_status(db.uid(), start=True, again=True)
 
 
 @app.post("/api/classifier/try")
 def try_classifier(b: Try):
     """What the saved classifier would say about a command. Nothing runs."""
-    c, t = classifier.config(), time.time()
+    c, t = classifier.config(db.uid()), time.time()
     if c["mode"] in ("off", "user"):
         raise vms.Problem("Save a classifier first")
-    d, why = classifier.ask(c, {"sandbox_id": "", "sandbox": "", "task": b.task, "action": "shell", "resources": [b.command], "metadata": {}})
+    d, why = classifier.ask(c, {"sandbox_id": "", "sandbox": "", "task": b.task, "action": "shell", "resources": [b.command], "metadata": {}}, db.uid())
     return {"decision": d, "reason": why, "seconds": round(time.time() - t, 2)}
 
 
@@ -1099,8 +1126,8 @@ def put_settings(b: dict):
     n = b.get("orchestrator_max")
     if not isinstance(n, int) or not 0 <= n <= 200:
         raise vms.Problem("Give a number from 0 to 200")
-    db.set_setting("orchestrator_max", n)
-    vms.push_metadata()
+    db.set_setting(f"orchestrator_max:{db.uid()}", n)
+    vms.push_metadata(uid=db.uid())
     return {"ok": True}
 
 
@@ -1127,8 +1154,6 @@ def main():
     if not db.setting("knowledge_shared"):     # once: sandboxes made before sharing was the default
         db.ex("update sandboxes set knowledge_scope='all' where knowledge_scope='tree'")
         db.set_setting("knowledge_shared", True)
-    if db.setting("default_policy") is None:
-        db.set_setting("default_policy", Policy().model_dump())
     os.makedirs(os.path.dirname(SOCK), 0o700, exist_ok=True)     # uvicorn opens the socket to all, so close the folder
     os.chmod(os.path.dirname(SOCK), 0o700)
     uvicorn.run(app, uds=SOCK, log_level="warning", access_log=False, proxy_headers=False)

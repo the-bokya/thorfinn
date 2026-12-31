@@ -12,7 +12,6 @@ import { Spark } from "@/components/spark"
 import { MainOp, MoreMenu, OP_ICON, useActions } from "@/components/sandbox-actions"
 import { drag, upload, useDrop } from "@/lib/dnd"
 import { ago, exact, type Sandbox, type State } from "@/lib/api"
-import { useMe } from "@/lib/me"
 import { cn } from "@/lib/utils"
 
 /** Drag a row to fork, stop or hand over the sandbox. Drop files on it to upload them. */
@@ -35,10 +34,10 @@ export function Sandboxes({ state }: { state: State }) {
   const [st, setSt] = useState("")
   const [sel, setSel] = useState<string[]>([])
   const [closed, setClosed] = useState<string[]>([])
-  const { create, fork, op, remove } = useActions(), me = useMe()
+  const { create, fork, op, remove } = useActions()
   const all = useMemo(() => state.sandboxes.filter((s) => s.role === "sandbox"), [state])
   const orchs = state.sandboxes.filter((s) => s.role === "orchestrator")
-  const hit = (s: Sandbox) => (!st || s.status === st) && (!q || [s.name, s.id, state.users[s.user_id] ?? "", ...s.tags].some((x) => x.toLowerCase().includes(q.toLowerCase())))
+  const hit = (s: Sandbox) => (!st || s.status === st) && (!q || [s.name, s.id, ...s.tags].some((x) => x.toLowerCase().includes(q.toLowerCase())))
 
   const rows = useMemo(() => {
     if (view === "list") return all.filter(hit).map((s) => ({ s, depth: 0, kids: 0 }))
@@ -85,7 +84,7 @@ export function Sandboxes({ state }: { state: State }) {
                       {closed.includes(s.id) && <span className="text-muted-foreground">+{kids}</span>}
                       {s.owner && <Badge variant="outline" className="max-sm:hidden">{orchs.find((o) => o.id === s.owner)?.name}</Badge>}
                       {view === "list" && s.fork_kind && <Badge variant="secondary">Fork</Badge>}
-                      {s.user_id !== me.id && <span className="text-muted-foreground" title="User">{state.users[s.user_id]}</span>}{s.tags.map((t) => <Badge key={t} variant="secondary">{t}</Badge>)}
+                      {s.tags.map((t) => <Badge key={t} variant="secondary">{t}</Badge>)}
                     </div>
                   </TableCell>
                   <TableCell title={s.error ?? undefined}><Status value={s.status} /></TableCell>

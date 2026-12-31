@@ -3,15 +3,15 @@ import { toast } from "sonner"
 
 export type Rule = { action: "allow" | "deny"; type: "domain" | "ip"; value: string; ports: string; proto: "any" | "tcp" | "udp"; note: string }
 export type Policy = { default: "allow" | "deny"; rules: Rule[] }
-export type Exposure = { id: number; sandbox_id: string; ip: string; proto: string; public_port: number | null; guest_port: number | null; sources: string[] }
+export type Exposure = { id: number; sandbox_id: string; ip: string; proto: string; public_port: number | null; guest_port: number | null; sources: string[]; sandbox_name?: string; user_name?: string }
 export type Sandbox = {
   id: string; name: string; role: string; status: string; parent_id: string | null; fork_kind: string | null; vcpus: number; cpu_percent: number | null; cpu_history: number[]; mem_used_mib: number | null; disk_used_gib: number | null; mem_mib: number; disk_gib: number
   template: string | null; expires_at: number | null; error: string | null; created_at: number; started_at: number | null; created_by: string
   knowledge_scope: string; owner: string | null; user_id: number; task: string | null; task_state: string | null; tags: string[]; model_ready: boolean; policy: Policy; exposures: Exposure[]
 }
-export type Approval = { id: number; by_id: string | null; created_at: number; action: string; args: Record<string, unknown>; reason: string; status: string; result: string | null; mine: boolean }
+export type Approval = { id: number; by_id: string | null; created_at: number; action: string; args: Record<string, unknown>; reason: string; status: string; result: string | null; mine: boolean; whose: string | null; sandbox_name: string | null }
 export type State = {
-  sandboxes: Sandbox[]; templates: { id: string; name: string; disk_gib: number }[]; approvals: Approval[]; auto: { calls: boolean; requests: boolean }; users: Record<string, string>; model_ready: boolean
+  sandboxes: Sandbox[]; templates: { id: string; name: string; disk_gib: number }[]; approvals: Approval[]; auto: { calls: boolean; requests: boolean }; model_ready: boolean
   host: { mem_total: number; mem_free: number; disk_total: number; disk_free: number; cpus: number; cpu: number | null; cpu_history: number[] }
 }
 export type Entry = { id: number; sandbox_id: string; sandbox_name: string; kind: string; key: string; value: unknown; updated_at: number; box: number | null; box_name: string | null; tags: string[] }

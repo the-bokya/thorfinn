@@ -490,7 +490,7 @@ def report(sb, kind, text):
 
 
 def new_orchestrator(name=None, *, user_id):
-    names, base, k = {s["name"] for s in db.q("select name from sandboxes")}, (name or "orchestrator").strip()[:40] or "orchestrator", 1
+    names, base, k = {s["name"] for s in db.q("select name from sandboxes where user_id=?", user_id)}, (name or "orchestrator").strip()[:40] or "orchestrator", 1
     name = base
     while name in names:
         k += 1
@@ -530,7 +530,8 @@ ADMIN_DECIDES = ("expose_port",)       # opens the server to the internet
 
 
 def may_decide(a, uid):
-    return users.is_admin(uid) or (approval_user(a) == uid and a["action"] not in ADMIN_DECIDES)
+    """Everybody decides for their own agents. What touches the server itself is for admins, whoever's agent asks."""
+    return users.is_admin(uid) if a["action"] in ADMIN_DECIDES else approval_user(a) == uid
 
 
 def auto_sweep():

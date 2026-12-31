@@ -39,7 +39,8 @@ create table if not exists users(id integer primary key autoincrement, name text
   ssh_keys text not null default '[]', epoch text not null, created_at real, seen_at real);
 create table if not exists logins(id text primary key, user_id integer not null, created_at real not null, seen_at real not null, expires_at real not null, agent text not null default '');
 """
-SEALED = {"classifier", "telegram", "front_key", "providers"}      # settings that hold a key or token
+SEALED = {"classifier", "telegram", "front_key", "providers"}      # settings that hold a key or token. Those of one user are called name:user
+sealed = lambda key: key.partition(":")[0] in SEALED
 _local = threading.local()
 me = contextvars.ContextVar("me", default=None)     # who made the web request that is being answered
 
@@ -63,6 +64,8 @@ def init():
     for t, c in (("sandboxes", "owner"), ("sandboxes", "task_by"), ("approvals", "by_id"), ("knowledge", "box"), ("views", "box"), ("knowledge", "tags"), ("alerts", "pending")):
         if c not in [r[1] for r in conn().execute(f"pragma table_info({t})")]:
             conn().execute(f"alter table {t} add column {c} {'integer' if c == 'box' else 'text'}")
+    if "as_user" not in [r[1] for r in conn().execute("pragma table_info(logins)")]:      # the user that an admin looks at the panel as
+        conn().execute("alter table logins add column as_user integer")
     for t in ("sandboxes", "snapshots", "knowledge", "views", "events"):      # whose it is. For boxes, see users.setup
         if "user_id" not in [r[1] for r in conn().execute(f"pragma table_info({t})")]:
             conn().execute(f"alter table {t} add column user_id integer")
@@ -71,9 +74,14 @@ def init():
 
 
 def uid():
-    """Limits a search to this user. None for an admin, who sees everything."""
+    """Limits a search to whoever is asking, admins too: they look at the things of somebody else as that user. None outside of a web request."""
     u = me.get()
-    return None if u is None or u["role"] == "admin" else u["id"]
+    return u and u["id"]
+
+
+def admin():
+    u = me.get()
+    return bool(u and u["role"] == "admin")
 
 
 def q(sql, *a):
@@ -99,13 +107,13 @@ def update(table, key, val, **kw):
 
 def event(actor, action, sandbox_id=None, /, **detail):
     u, s = me.get(), one("select user_id from sandboxes where id=?", sandbox_id) if sandbox_id else None
-    insert("events", at=time.time(), actor=u["name"] if u and actor == "user" else actor, sandbox_id=sandbox_id, action=action, detail=json.dumps(detail), user_id=s["user_id"] if s else u and u["id"])
+    insert("events", at=time.time(), actor=(f"{u['admin']['name']} as {u['name']}" if u.get("admin") else u["name"]) if u and actor == "user" else actor, sandbox_id=sandbox_id, action=action, detail=json.dumps(detail), user_id=s["user_id"] if s else u and u["id"])
 
 
 def setting(key, default=None):
     r = one("select value from settings where key=?", key)
-    return json.loads(seal.open_(r["value"], "setting " + key) if key in SEALED else r["value"]) if r else default
+    return json.loads(seal.open_(r["value"], "setting " + key) if sealed(key) else r["value"]) if r else default
 
 
 def set_setting(key, value):
-    ex("insert into settings values(?,?) on conflict(key) do update set value=excluded.value", key, seal.close(json.dumps(value), "setting " + key) if key in SEALED else json.dumps(value))
+    ex("insert into settings values(?,?) on conflict(key) do update set value=excluded.value", key, seal.close(json.dumps(value), "setting " + key) if sealed(key) else json.dumps(value))

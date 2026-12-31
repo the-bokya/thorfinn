@@ -29,7 +29,7 @@ Every agent gets a small virtual machine of its own that you can throw away. For
 - **Knowledge base.** Agents record facts, notes and state with a small command, `kb`. Entries have tags and boxes. Steps that led to one another form a chain, drawn as a graph.
 - **Network rules.** Allow or deny by domain, IP address and port, for all sandboxes or one. Public addresses and single ports can be attached to a sandbox.
 - **Model providers.** Add as many as you like, hosted or on your own server, and pick a model from any of them for each sandbox.
-- **Users and roles.** Admins manage the server. Users have their own sandboxes, orchestrators and knowledge, within limits, and do not see those of others.
+- **Users and roles.** Everybody has their own sandboxes, orchestrators, knowledge, model providers, Telegram bot and settings, and does not see those of others. Admins manage the users and the server, and can view the panel as any user.
 
 ## Screens
 
@@ -64,7 +64,7 @@ A question to the knowledge base, answered as a page.
 </tr>
 <tr>
 <td width="50%" valign="top"><b>Network</b><br>Public addresses, open ports and rules for all sandboxes.<br><br><a href="docs/screenshots/09-network.png"><img src="docs/screenshots/09-network.png" alt="Network"></a></td>
-<td width="50%" valign="top"><b>Users</b><br>Roles, limits and SSH keys.<br><br><a href="docs/screenshots/10-users.png"><img src="docs/screenshots/10-users.png" alt="Users"></a></td>
+<td width="50%" valign="top"><b>Users</b><br>Roles, limits, SSH keys, and viewing the panel as a user.<br><br><a href="docs/screenshots/10-users.png"><img src="docs/screenshots/10-users.png" alt="Users"></a></td>
 </tr>
 <tr>
 <td width="50%" valign="top"><b>Network of a sandbox</b><br>What one sandbox may reach.<br><br><a href="docs/screenshots/11-sandbox-network.png"><img src="docs/screenshots/11-sandbox-network.png" alt="Network of a sandbox"></a></td>
@@ -138,8 +138,10 @@ If you lock yourself out: `cd /opt/sandbox-panel/backend && sudo ../venv/bin/pyt
 - The panel listens on 127.0.0.1 only, so SSH is the way in. Do not put it on the internet.
 - Each sandbox is a virtual machine with its own kernel, network namespace and jail. Sandboxes cannot reach each other or the server's own ports, apart from the gateway.
 - opencode's interface comes from inside the sandbox, so it is not trusted. It gets its own web origin and cannot call the panel.
-- Every request is checked for the user's role and for who owns the sandbox. Routes without a rule are for admins only.
-- No sandbox gets the key of a shared model provider, not even one of an admin. Model calls go through the server, which adds it.
+- Every request is checked for the user's role and for who owns the sandbox, for admins too. Routes without a rule are for admins only.
+- An admin sees the things of somebody else only by viewing the panel as that user. A bar shows it all the time, and Activity records it for both, with both names.
+- Users cannot point the server at itself or at private networks when they add a model provider.
+- No sandbox gets the key of a model provider from Settings, not even one of an admin. An admin can let a user use the admins' providers, without showing the keys. Model calls go through the server, which adds it.
 - Password hashes, provider keys, variables and the Telegram token are encrypted in the database with AES-256-GCM. The key is in `/etc/sandbox-panel/key`, for root only. Back it up apart from the database: one is useless without the other.
 - Passwords are hashed with scrypt. Sign-ins can be ended, and guessing is slowed down.
 
@@ -148,7 +150,7 @@ Limits to know about:
 - **User accounts are new.** Their tests in `tests/users.py` pass, but they have seen little real use. Start with people you trust.
 - The panel runs as root, because it manages virtual machines and networks.
 - An agent has root inside its sandbox. The classifier and approvals are a help, not a wall. For hard limits use network rules.
-- Admins see everything, including other people's sandboxes. Agents can read the variables of their sandbox, and a model key set for that sandbox alone.
+- Admins can get to everything, including other people's sandboxes, by viewing the panel as them. Agents can read the variables of their sandbox, and a model key set for that sandbox alone.
 - What agents write in the knowledge base is their claim, not a fact. Other agents read it too, so one that was tricked can mislead the rest.
 - Nobody outside the project has audited it.
 

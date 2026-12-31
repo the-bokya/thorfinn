@@ -16,7 +16,6 @@ import { Icon, IconButton } from "@/components/icon"
 import { Popover } from "@/components/ui/popover"
 import { TagEditor, TagFilter } from "@/components/tags"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { useMe } from "@/lib/me"
 import { act, ago, api, type Boxes, type Entry, type Filters, exact, show, usePoll, useSettled } from "@/lib/api"
 
 const where = (box: number | null, tags: string[] = []) => [...(box == null ? [] : [["box", String(box)]]), ...tags.map((t) => ["tag", t])]
@@ -76,14 +75,13 @@ function Chip({ id, name, n, about, box, pick }: { id: number | null; name: stri
 
 /** One chip per box. Everything below shows only what is in the chosen one. */
 function BoxBar({ d, box, pick }: { d: Boxes; box: number | null; pick: (b: number | null) => void }) {
-  const me = useMe()
   const [adding, setAdding] = useState(false)
   const [f, setF] = useState({ name: "", about: "" })
   const [confirm, ask] = useConfirm()
   const chip = (id: number | null, name: string, n: number, about: string) => <Chip key={String(id)} {...{ id, name, n, about, box, pick }} />
   const cur = d.boxes.find((b) => b.id === box)
   return (
-    <div className="flex flex-wrap items-center gap-1.5">{chip(null, "Everything", d.all, "")}{d.boxes.map((b) => chip(b.id, b.user_id === me.id ? b.name : `${b.name}, ${b.user_name}`, b.entries, b.about))}{(d.unsorted > 0 || box === 0) && chip(0, "Unsorted", d.unsorted, "")}
+    <div className="flex flex-wrap items-center gap-1.5">{chip(null, "Everything", d.all, "")}{d.boxes.map((b) => chip(b.id, b.name, b.entries, b.about))}{(d.unsorted > 0 || box === 0) && chip(0, "Unsorted", d.unsorted, "")}
       {adding ? <form className="flex flex-wrap gap-1.5" onKeyDown={(e) => e.key === "Escape" && setAdding(false)} onSubmit={async (e) => { e.preventDefault(); if (await act("Add box", async () => pick((await api<{ id: number }>("POST", "/boxes", f)).id))) { setF({ name: "", about: "" }); setAdding(false) } }}>
         <Input autoFocus required aria-label="Name of the box" className="w-36" maxLength={40} placeholder="Name" value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} /><Input aria-label="What belongs in it" className="w-72" maxLength={300} placeholder="What belongs in it" value={f.about} onChange={(e) => setF({ ...f, about: e.target.value })} /><Button type="submit">Add</Button><Button type="button" variant="ghost" onClick={() => setAdding(false)}>Cancel</Button></form>
         : <IconButton icon={Add01Icon} size="icon" label="New box" onClick={() => setAdding(true)} />}

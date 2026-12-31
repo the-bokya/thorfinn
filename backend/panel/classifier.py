@@ -18,19 +18,21 @@ _seen = {}
 _pool = ThreadPoolExecutor(8)
 
 
-def config():
-    return {**DEFAULT, **(db.setting("classifier") or {})}
+def config(uid):
+    """Each user decides how the calls of their agents are checked."""
+    return {**DEFAULT, **(db.setting(f"classifier:{uid}") or {})}
 
 
 def gated(sb):
-    c = config()
+    c = config(sb["user_id"])
     # "only" limits it to some sandboxes. The tests use this to leave others alone.
     return c["actions"] if c["mode"] != "off" and sb["role"] == "sandbox" and (not c.get("only") or sb["id"] in c["only"]) else []
 
 
 # ---- Laya: decides on this server, after a model has taught it the system prompt ------------------------------
-_learn = {"id": None, "state": "idle", "done": 0, "total": 0, "error": None, "stats": None, "at": 0.0}
+_learned = {}                               # lesson: how far it is
 _learning = threading.Lock()
+_teacher = threading.Semaphore(1)           # one lesson at a time
 
 
 def laya(path, body, timeout=20):
@@ -75,9 +77,11 @@ def _label(c, m, batch):
     return [None] * len(batch)
 
 
-def _teach(c, i):
+def _teach(c, i, uid):
+    _learn = _learned[i]
+    _teacher.acquire()
     try:
-        m = providers.shared(c["model"])
+        m = providers.shared(uid, c["model"])
         if not m:
             raise vms.Problem("Choose a model in Settings first. Laya learns the system prompt from it")
         with open(POOL) as f:
@@ -94,20 +98,24 @@ def _teach(c, i):
         labels = [a if a == b else None for a, b in zip(*votes)]
         _learn.update(state="fitting")
         _learn.update(stats=laya("/learn", {"id": i, "labels": labels}, 120), state="ready")
-        db.set_setting("laya_last", {"id": i, "prompt": c["prompt"].strip()})
-        db.event("panel", "Laya learned the prompt")
+        db.set_setting(f"laya_last:{uid}", {"id": i, "prompt": c["prompt"].strip()})
+        db.insert("events", at=time.time(), actor="panel", sandbox_id=None, action="Laya learned the prompt", detail="{}", user_id=uid)
     except Exception as e:
         _learn.update(state="failed", error=str(e) if isinstance(e, vms.Problem) else f"Laya could not learn ({type(e).__name__})")
+    finally:
+        _teacher.release()
 
 
-def laya_status(start=False, again=False):
+def laya_status(uid, start=False, again=False):
     """Where learning stands for the prompt in use. With start, learns it if that has not been done."""
-    c = config()
+    c = config(uid)
     i = laya_id(c)
     with _learning:
-        if _learn["state"] in ("labelling", "fitting"):
+        new = i not in _learned
+        _learn = _learned.setdefault(i, {})
+        if not new and _learn["state"] in ("labelling", "fitting"):
             return dict(_learn)
-        if _learn["id"] != i or again or (_learn["state"] == "failed" and start and time.time() - _learn["at"] > 60):
+        if new or again or (_learn["state"] == "failed" and start and time.time() - _learn["at"] > 60):
             _learn.update(id=i, state="idle", done=0, total=0, error=None, stats=None, at=time.time())
         if _learn["state"] == "idle" and not again:
             try:
@@ -118,19 +126,19 @@ def laya_status(start=False, again=False):
                 return {**_learn, "state": "failed", "error": "The Laya service is not running"}
         if _learn["state"] == "idle" and start:
             _learn.update(state="labelling", total=len(json.load(open(POOL))), at=time.time())
-            threading.Thread(target=_teach, args=(c, i), daemon=True).start()
+            threading.Thread(target=_teach, args=(c, i, uid), daemon=True).start()
         return dict(_learn)
 
 
-def ask_laya(c, call):
+def ask_laya(c, call, uid):
     if call["action"] != "shell":
         return "ask", "Laya only judges shell commands"
     body = {"task": call["task"] or "Work in the sandbox", "command": call.get("command") or "\n".join(call["resources"])}
     try:
         d = laya("/decide", {"id": laya_id(c), **body}, 90)
     except LookupError:
-        laya_status(start=True)
-        last = db.setting("laya_last") or {}     # same prompt, taught with older examples: good enough until the new lesson is done
+        laya_status(uid, start=True)
+        last = db.setting(f"laya_last:{uid}") or {}     # same prompt, taught with older examples: good enough until the new lesson is done
         try:
             if last.get("prompt") != c["prompt"].strip():
                 raise LookupError
@@ -140,12 +148,12 @@ def ask_laya(c, call):
     return d["decision"], d["reason"]
 
 
-def ask(c, call):
+def ask(c, call, uid):
     if c["mode"] == "laya":
-        d, why = ask_laya(c, call)
+        d, why = ask_laya(c, call, uid)
         if d != "ask" or not c.get("second") or call["action"] != "shell":
             return d, why
-        return ask({**c, "mode": "model"}, call)     # unsure, and the user wants a model to look before being asked
+        return ask({**c, "mode": "model"}, call, uid)     # unsure, and the user wants a model to look before being asked
     if c["mode"] == "user":
         return "ask", ""
     head = {"Authorization": "Bearer " + c["key"]} if c["key"] else {}
@@ -154,7 +162,9 @@ def ask(c, call):
         r.raise_for_status()
         d = r.json()
     else:
-        m = providers.shared(c["model"])
+        m = providers.shared(uid, c["model"])
+        if not m:
+            return "ask", "There is no model to check this"
         r = httpx.post(m["base_url"].rstrip("/") + "/chat/completions", timeout=30, headers=providers.head(m), json={
             "model": m["name"], "temperature": 0, "messages": [
                 {"role": "system", "content": "You check one tool call of an AI agent before it runs. Policy:\n" + c["prompt"] +
@@ -191,7 +201,7 @@ def full_command(sb, p):
 def judge(sb, p):
     call = {"sandbox_id": sb["id"], "sandbox": sb["name"], "task": sb["task"], "action": p["action"], "resources": p["resources"], "metadata": p.get("metadata") or {}, "command": full_command(sb, p)}
     try:
-        decision, why = ("allow", "Approved automatically") if actions.auto(sb["user_id"])["calls"] else ask(config(), call)
+        decision, why = ("allow", "Approved automatically") if actions.auto(sb["user_id"])["calls"] else ask(config(sb["user_id"]), call, sb["user_id"])
     except Exception as e:
         decision, why = "ask", f"The classifier failed ({type(e).__name__}), so this needs you"
     try:
@@ -207,8 +217,6 @@ def judge(sb, p):
 
 
 def poll():
-    if config()["mode"] == "off":
-        return
     for sb in db.q("select * from sandboxes where status='running' and role='sandbox'"):
         if not gated(sb):
             continue

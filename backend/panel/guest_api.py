@@ -5,7 +5,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 import httpx
-from . import actions, config, db, gateway, mail, stats, users, vms, providers
+from . import actions, config, db, gateway, mail, stats, vms, providers
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 _rate = defaultdict(deque)
@@ -123,9 +123,10 @@ SID = {"type": "string", "description": "Sandbox id"}
 
 
 def _limit(extra=1):
-    lim = db.setting("orchestrator_max", 10)
-    if db.one("select count(*) c from sandboxes where role='sandbox'")["c"] + extra > lim:
-        raise vms.Problem(f"The panel allows {lim} sandboxes in total. Ask the user to raise it, or request deletion of one")
+    uid = _ctx.me["user_id"]
+    lim = db.setting(f"orchestrator_max:{uid}", 10)
+    if db.one("select count(*) c from sandboxes where role='sandbox' and user_id=?", uid)["c"] + extra > lim:
+        raise vms.Problem(f"The user allows {lim} sandboxes in total. Ask them to raise it in Settings, or request deletion of one")
 
 
 _ctx = threading.local()     # the orchestrator whose call this thread is running
@@ -221,7 +222,7 @@ def _env(_):
     m = {l.split(":")[0]: int(l.split()[1]) >> 10 for l in open("/proc/meminfo")}
     st = os.statvfs(config.POOL)
     return {"memory_mb": {"total": m["MemTotal"], "free": m["MemAvailable"]}, "disk_gb": {"total": st.f_blocks * st.f_frsize >> 30, "free": st.f_bavail * st.f_frsize >> 30},
-            "cpu_threads": os.cpu_count(), "cpu_percent": stats.host, "load": round(os.getloadavg()[0], 1), "sandboxes": {"used": db.one("select count(*) c from sandboxes where role='sandbox'")["c"], "limit": db.setting("orchestrator_max", 10)},
+            "cpu_threads": os.cpu_count(), "cpu_percent": stats.host, "load": round(os.getloadavg()[0], 1), "sandboxes": {"used": db.one("select count(*) c from sandboxes where role='sandbox' and user_id=?", _ctx.me["user_id"])["c"], "limit": db.setting(f"orchestrator_max:{_ctx.me['user_id']}", 10)},
             "public_ips": [config.MAIN_IP] + [r["addr"] for r in db.q("select addr from ips")], "open_ports": db.q("select e.sandbox_id, e.ip, e.proto, e.public_port, e.guest_port from exposures e join sandboxes s on s.id=e.sandbox_id where s.user_id=?", _ctx.me["user_id"]),
             "templates": _templates({}), "requests_waiting_for_user": [{"id": a["id"], "action": a["action"]} for a in db.q("select * from approvals where status='pending'") if actions.approval_user(a) == _ctx.me["user_id"]]}
 
@@ -354,18 +355,18 @@ async def mcp(req: Request):
     return {"jsonrpc": "2.0", "id": m["id"], "result": r}
 
 
-# ---- the shared model: no sandbox holds its key ---------------------------------------------------------------
+# ---- models: no sandbox holds the key of a provider -----------------------------------------------------------
 
 def _shared(sb):
-    u = users.get(sb["user_id"])
-    if not u or u["disabled"] or not (u["shared_model"] or u["role"] == "admin"):
-        raise HTTPException(403, "This user may not use the shared models")
+    if not providers.usable(sb["user_id"]):
+        raise HTTPException(403, "This user has no model provider")
 
 
 @app.get("/model/v1/models")
 def relay_models(req: Request):
-    _shared(caller(req))
-    return {"object": "list", "data": [{"id": k, "object": "model"} for k in db.setting("model_limits") or {}]}
+    sb = caller(req)
+    _shared(sb)
+    return {"object": "list", "data": [{"id": k, "object": "model"} for k in providers.limits(sb["user_id"])]}
 
 
 @app.post("/model/v1/chat/completions")
@@ -376,9 +377,9 @@ async def relay(req: Request):
     b = await body(req, 24_000_000)
     if not isinstance(b, dict) or not isinstance(b.get("model", ""), str):
         raise HTTPException(400, "Expected JSON")
-    m = providers.shared(b.get("model"), sb["role"] == "orchestrator")
+    m = providers.shared(sb["user_id"], b.get("model"), sb["role"] == "orchestrator")
     if not m:
-        raise HTTPException(503, "No model is set up")
+        raise HTTPException(503, "That model is not set up")
     c = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=15))
     try:
         r = await c.send(c.build_request("POST", m["base_url"] + "/chat/completions", headers=providers.head(m), json={**b, "model": m["name"]}), stream=True)

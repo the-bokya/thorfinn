@@ -8,6 +8,7 @@ PW = "test-" + secrets.token_hex(16)
 db.me.set(db.one("select * from users where role='admin' and name not like 'e2e-%' order by id limit 1"))
 ID = users.add(NAME, "admin")["user"]["id"]
 users.set_password(ID, PW, False)
+users.change(ID, shared_model=1)
 
 
 @atexit.register

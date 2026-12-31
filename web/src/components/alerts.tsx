@@ -13,7 +13,7 @@ type Bot = { set: boolean; name: string }
 type Chat = { id: string; type: string; name: string }
 type A = { on: boolean; chat: string; chat_name: string; every: number; about: string; quiet: boolean; last_at: number | null; last_text: string; error: string | null; next_at: number | null; busy: boolean }
 
-/** One bot for all orchestrators. The token is never sent back to the browser. */
+/** One bot for all orchestrators of a user. The token is never sent back to the browser. */
 export function TelegramBot() {
   const { data, reload } = usePoll<Bot>("/telegram", 30_000)
   const [t, setT] = useState("")

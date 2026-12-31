@@ -32,20 +32,20 @@ function Decided({ list, state }: { list: Approval[]; state: State }) {
 }
 
 function OrchestratorPane({ o, state }: { o: Sandbox; state: State }) {
-  const [tab, setTab] = useState("chat"), admin = useAdmin()
+  const [tab, setTab] = useState("chat")
   const [bar, setBar] = useState<HTMLElement | null>(null)
   const mine = requestsOf(state, o.id), waiting = mine.filter((a) => a.status === "pending"), past = mine.filter((a) => a.status !== "pending").slice(0, 12)
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 lg:flex-row">
       <Tabs value={tab} onValueChange={(v) => setTab(String(v))} className="min-h-0 min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2"><TabsList>{([["chat", "Agent", AiChat02Icon], ["live", "Live", DashboardSquare01Icon], ["alerts", "Alerts", Notification03Icon]] as const).filter(([v]) => admin || v !== "alerts").map(([v, l, i]) => <TabsTrigger key={v} value={v}><Icon of={i} />{l}</TabsTrigger>)}</TabsList>
+        <div className="flex flex-wrap items-center gap-2"><TabsList>{([["chat", "Agent", AiChat02Icon], ["live", "Live", DashboardSquare01Icon], ["alerts", "Alerts", Notification03Icon]] as const).map(([v, l, i]) => <TabsTrigger key={v} value={v}><Icon of={i} />{l}</TabsTrigger>)}</TabsList>
           <div className="flex min-w-0 flex-1 items-center justify-end gap-0.5"><div ref={setBar} hidden={tab === "alerts"} className="flex min-w-0 flex-1 justify-end" />
             <Popover label="Auto-approve" trigger={<Button variant="ghost" className="text-muted-foreground"><Icon of={Shield01Icon} />{state.auto.calls && state.auto.requests ? "Approves all" : state.auto.calls || state.auto.requests ? "Approves some" : "Asks you"}</Button>}><AutoApprove state={state} /></Popover>
             {past.length > 0 && <Popover label="Decided requests" trigger={<Button size="icon" variant="ghost" className="text-muted-foreground" aria-label="Decided requests" title="Decided requests"><Icon of={TransactionHistoryIcon} /></Button>}><p className="font-medium">Decided</p><Decided list={past} state={state} /></Popover>}</div></div>
         <TabsContent keepMounted value="chat" className="flex min-h-0 flex-col">{o.status === "running" ? <OpenCode id={o.id} base="orchestrator" ready={o.model_ready} bar={tab === "chat" ? bar : null} />
           : <div className="grid h-full place-items-center"><None action={<MainOp s={o} />}>{o.name} is {o.status === "error" ? "not running" : o.status}.</None></div>}</TabsContent>
         <TabsContent value="live" className="min-h-0 overflow-auto"><LiveView id={o.id} state={state} bar={bar} /></TabsContent>
-        {admin && <TabsContent value="alerts" className="min-h-0 overflow-auto"><Alerts id={o.id} /></TabsContent>}
+        <TabsContent value="alerts" className="min-h-0 overflow-auto"><Alerts id={o.id} /></TabsContent>
       </Tabs>
       {waiting.length > 0 && <aside className="flex shrink-0 flex-col gap-2 overflow-auto text-xs max-lg:order-first max-lg:max-h-[40svh] lg:w-72"><h2 className="flex h-8 items-center font-medium">Waiting for you</h2>{waiting.map((a) => <Request key={a.id} a={a} state={state} />)}</aside>}
     </div>
@@ -67,7 +67,6 @@ function OrchTab({ o, on, waiting, open, place, shift }: { o: Sandbox; on: boole
 
 /** A bar with one tab per orchestrator. Opened ones stay alive, so switching does not reload them. */
 export function Orchestrator({ state, stopAll }: { state: State; stopAll: () => void }) {
-  const admin = useAdmin()
   const [order, setOrder] = useState<string[]>(() => { try { return JSON.parse(localStorage.orchestrators ?? "[]") } catch { return [] } })
   const at = (id: string) => { const i = order.indexOf(id); return i < 0 ? order.length : i }     // new ones come last
   const all = state.sandboxes.filter((s) => s.role === "orchestrator").sort((a, b) => at(a.id) - at(b.id) || a.created_at - b.created_at)
@@ -96,20 +95,22 @@ export function Orchestrator({ state, stopAll }: { state: State; stopAll: () => 
       </div>
       {/* Always in the same order: moving an iframe in the page would reload it. */}
       {all.filter((o) => o === cur || seen.includes(o.id)).sort((a, b) => a.id.localeCompare(b.id)).map((o) => <div key={o.id} role="tabpanel" hidden={o !== cur} className="flex min-h-0 flex-1 flex-col"><OrchestratorPane o={o} state={state} /></div>)}
-      {!cur && !adding && <None action={state.model_ready || !admin ? <Button onClick={() => setAdding(true)}><Icon of={Add01Icon} />New orchestrator</Button> : <Button nativeButton={false} render={<a href="#/settings" />}>Add a model API key</Button>}>An agent that creates and runs sandboxes for you.</None>}
+      {!cur && !adding && <None action={state.model_ready ? <Button onClick={() => setAdding(true)}><Icon of={Add01Icon} />New orchestrator</Button> : <Button nativeButton={false} render={<a href="#/settings" />}>Add a model provider</Button>}>An agent that creates and runs sandboxes for you.</None>}
     </div>
   )
 }
 
 export function Network({ state }: { state: State }) {
-  const { data, error } = useNet()
+  const { data, error } = useNet(), admin = useAdmin()
+  const asked = state.approvals.filter((a) => a.whose && a.status === "pending")      // what users' agents want and only an admin can allow
   const save = (which: string) => (p: unknown) => act("Save rules", () => api("PUT", `/network/policy/${which}`, p))
   return (
     <Page title="Network">
       {error && <Problem>{error}</Problem>}
-      {!data ? !error && <Loading /> : <div className="flex flex-col gap-5"><PublicIps net={data} sandboxes={state.sandboxes} />
-        <Section title="Rules for every sandbox" info="A block here cannot be overridden by a sandbox's own rules."><PolicyEditor noDefault value={data.global_policy} onSave={save("global")} /></Section>
-        <Section title="Starting rules for new sandboxes"><PolicyEditor value={data.default_policy} onSave={save("default")} /></Section></div>}
+      {!data ? !error && <Loading /> : <div className="flex flex-col gap-5">{asked.length > 0 && <Section title="Users ask for"><div className="grid max-w-3xl grid-cols-[repeat(auto-fit,minmax(18rem,1fr))] gap-2">{asked.map((a) => <Request key={a.id} a={a} state={state} />)}</div></Section>}
+        {admin && <PublicIps net={data} sandboxes={state.sandboxes} />}
+        {admin && <Section title="Rules for the whole server" info="They hold for the sandboxes of every user. A block here cannot be overridden by a sandbox's own rules."><PolicyEditor noDefault value={data.global_policy} onSave={save("global")} /></Section>}
+        <Section title="Starting rules for your new sandboxes"><PolicyEditor value={data.default_policy} onSave={save("default")} /></Section></div>}
     </Page>
   )
 }
@@ -169,9 +170,9 @@ export function Settings({ state }: { state: State }) {
       {!state.model_ready && <Notice>Add a provider and choose a model.</Notice>}{error && <Problem>{error}</Problem>}
       <div className="flex max-w-3xl flex-col gap-4">
         <Group title="Models, prompt and keys"><ScopeEditor scope="global" /></Group>
-        <Group title="Approvals">{data ? <Classifier value={data.classifier} all={data.classifier_actions} /> : !error && <Loading />}<Row label="Auto-approve" info="For all your sandboxes. Each user decides this for their own. All of it is listed in Activity."><AutoApprove bare state={state} /></Row></Group>
+        <Group title="Approvals">{data ? <Classifier value={data.classifier} all={data.classifier_actions} /> : !error && <Loading />}<Row label="Auto-approve" info="For all your sandboxes. All of it is listed in Activity."><AutoApprove bare state={state} /></Row></Group>
         <Group title="Telegram"><TelegramBot /></Group>
-        <Group title="Limits"><Row label="Sandboxes in total" info="An orchestrator cannot add one beyond this, whoever it belongs to. People can. Limits per user are on the Users page."><div className="flex items-center gap-1.5"><Input aria-label="Sandboxes in total" type="number" min={0} max={200} className="w-20" value={max.v ?? ""} onChange={(e) => max.set(e.target.value)} /><SaveBar dirty={max.dirty && !!max.v} save={() => act("Save limit", () => api("PUT", "/settings", { orchestrator_max: +max.v! }))} undo={max.undo} /></div></Row></Group>
+        <Group title="Limits"><Row label="Sandboxes in total" info="Your orchestrators cannot add one beyond this. You can."><div className="flex items-center gap-1.5"><Input aria-label="Sandboxes in total" type="number" min={0} max={200} className="w-20" value={max.v ?? ""} onChange={(e) => max.set(e.target.value)} /><SaveBar dirty={max.dirty && !!max.v} save={() => act("Save limit", () => api("PUT", "/settings", { orchestrator_max: +max.v! }))} undo={max.undo} /></div></Row></Group>
         {state.templates.length > 0 && <Group title="Templates"><div className="divide-y rounded-lg border text-xs">{state.templates.map((t) => <div key={t.id} className="flex h-8 items-center gap-2 pr-1 pl-2.5"><span className="flex-1 truncate">{t.name}</span><span className="text-muted-foreground">{t.disk_gib} GB</span><IconButton icon={Delete02Icon} label={`Delete ${t.name}`} onClick={() => ask({ title: `Delete the template “${t.name}”?`, text: "Sandboxes made from it stay.", label: "Delete", go: () => act("Delete template", () => api("DELETE", `/snapshots/${t.id}`)) })} /></div>)}</div></Group>}
       </div>{confirm}
     </Page>

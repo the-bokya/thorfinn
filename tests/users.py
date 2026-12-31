@@ -6,7 +6,7 @@ sys.path.insert(0, "/opt/sandbox-panel/backend"); sys.path.insert(0, os.path.dir
 from panel import app as panel, db, users, vms
 from mock_model import __file__ as MOCK
 from admin import NAME, PW
-from panel import config, providers, seal
+from panel import config, fc, providers, seal
 res = []
 
 
@@ -85,9 +85,34 @@ def main(admin):
         fa = p.submit(a.do, "POST", "/sandboxes", {"name": "e2e-ua", "mem_mib": 1024, "disk_gib": 10}); fb = p.submit(b.do, "POST", "/sandboxes", {"name": "e2e-ub", "mem_mib": 1024, "disk_gib": 10}); fo = p.submit(b.do, "POST", "/orchestrator", {"name": "e2e-uo"})
         A, B, O = fa.result()["id"], fb.result()["id"], fo.result()["id"]
     run = lambda who, sid, cmd: who.do("POST", f"/exec/{sid}", {"cmd": cmd})["output"].strip()
-    theirs = admin.get("/state")["sandboxes"]; other = next(s["id"] for s in theirs if s["user_id"] not in (ia, ib))
-    check("admin sees all, users only their own", {A, B} <= {s["id"] for s in theirs} and [s["id"] for s in a.get("/state")["sandboxes"]] == [A] and {s["id"] for s in b.get("/state")["sandboxes"]} == {B, O})
-    check("a user is told no other names", list(a.get("/state")["users"].values()) == ["e2e-ann"])
+    im = admin.get("/me")["id"]; first = db.one("select id from users where role='admin' order by id limit 1")["id"]; other = (db.one("select id from sandboxes where user_id=?", first) or {}).get("id") or admin.do("POST", "/sandboxes", {"name": "e2e-uother", "mem_mib": 512, "disk_gib": 10})["id"]
+    check("everybody sees only their own, admins too", not {A, B, O} & {s["id"] for s in admin.get("/state")["sandboxes"]} and [s["id"] for s in a.get("/state")["sandboxes"]] == [A] and {s["id"] for s in b.get("/state")["sandboxes"]} == {B, O})
+    check("an admin cannot open the sandbox of a user as themselves", all(admin.no(*x) for x in (("GET", f"/scopes/sandbox:{A}"), ("POST", f"/exec/{A}", {"cmd": "id"}), ("DELETE", f"/sandboxes/{A}"), ("GET", f"/opencode/{A}"))) and ws(admin.cookie, A)[0] != 101)
+    check("a user is told no other names", not re.search(r"e2e-bob|" + NAME, json.dumps(a.get("/state")))); check("a new user does not get the models of the admins by itself", a.get("/models")["models"] == [] and not a.get("/state")["model_ready"] and "api_key" not in vms.metadata(vms.get(A))["model"] and run(a, A, "curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer $(cat /run/sandbox/token)\" http://10.0.0.1:8800/model/v1/models") == "403")
+
+    # Settings: each user has their own.
+    mine0 = {k: db.one("select * from scopes where scope=?", f"{k}:{first}") for k in ("global", "orchestrator")}, {k: db.setting(f"{k}:{first}") for k in users.OWN}, [p for p in providers.every() if p["user_id"] == first]
+    def setup(w, word, n):
+        w.do("PUT", "/scopes/global", {"prompt": f"PROMPT-OF-{word}", "env": {"WORD": f"variable-of-{word}"}}); w.do("PUT", "/scopes/orchestrator", {"prompt": f"ORCH-OF-{word}"}); w.do("PUT", "/settings", {"orchestrator_max": n}); w.do("PUT", "/classifier", {"mode": "user", "actions": ["shell"], "prompt": f"RULES-OF-{word}"})
+        w.do("PUT", "/network/policy/default", {"default": "deny", "rules": [{"action": "allow", "type": "domain", "value": f"{word}.example"}]}); return w.do("POST", "/providers", {"name": f"e2e {word}", "base_url": "https://example.com/v1", "api_key": f"key-of-{word}-1234567"})["id"]
+    pa1, pb1 = setup(a, "ann", 3), setup(b, "bob", 4); look = lambda w: json.dumps([w.get(p) for p in ("/scopes/global", "/scopes/orchestrator", "/settings", "/network", "/providers", "/models", "/telegram")])
+    la, lb, lm = look(a), look(b), look(admin); check("prompt, variables, checks, limits, network rules and providers are each user's own", all(f"-OF-{w}" in l and f"{w}.example" in l and f"e2e {w}" in l and f'"orchestrator_max": {n}' in l for w, l, n in (("ann", la, 3), ("bob", lb, 4))) and "bob" not in la and "ann" not in lb and not re.search("OF-(ann|bob)|e2e (ann|bob)", lm), (la[:200], lb[:200]))
+    ma, mb, mo, mx = [json.dumps(vms.metadata(vms.get(x))) for x in (A, B, O, other)]; check("and reach only their own sandboxes", "PROMPT-OF-ann" in ma and "variable-of-ann" in ma and '"gated": ["shell"]' in ma and "bob" not in ma.replace("e2e-bob", "") and "PROMPT-OF-bob" in mb and "ORCH-OF-bob" in mo and "bob.example" in mo and "variable-of" not in mo and not re.search("OF-(ann|bob)", mx))
+    check("the keys are masked, and in no sandbox", "key-of-" not in la + lb + ma + mb + mo); check("nor can one change the provider of another", all(w.no(m, f"/providers/{x}", {"name": "x", "base_url": "https://evil.example/v1"} if m == "PUT" else None) for w, x in ((a, pb1), (admin, pb1), (b, pa1)) for m in ("PUT", "DELETE")))
+    a.do("PUT", f"/models/sandbox:{A}", {"name": f"{pb1}/x"}); check("nor use its models", not providers.shared(ia, f"{pb1}/x") and "api_key" not in vms.metadata(vms.get(A))["model"]); a.do("PUT", f"/models/sandbox:{A}", {"name": ""})
+    near = "http://127.0.0.1:8700/v1", "http://10.98.0.1:8800/v1", "https://localhost/v1", "https://127.0.0.1/v1", "https://10.0.0.1/v1", "https://[::1]/v1", "https://169.254.169.254/v1"; check("a user cannot make the server call itself", all(a("POST", "/providers", {"name": "e2e", "base_url": x})[0] == 400 for x in near) and all(a("PUT", "/classifier", {"mode": "http", "url": x})[0] == 400 for x in near))
+    check("one user's bot is not another's", a.no("PUT", "/telegram", {"token": "rubbish"}) and a.get("/telegram") == {"set": False, "name": ""} and a.no("GET", "/telegram/chats")); check("the rules for the whole server are for admins", a("PUT", "/network/policy/global", {"default": "allow", "rules": []})[0] == 403)
+    check("the first admin's settings are untouched", mine0 == ({k: db.one("select * from scopes where scope=?", f"{k}:{first}") for k in ("global", "orchestrator")}, {k: db.setting(f"{k}:{first}") for k in users.OWN}, [p for p in providers.every() if p["user_id"] == first]))
+    for w, x in ((a, pa1), (b, pb1)): w.do("DELETE", f"/providers/{x}"); w.do("PUT", "/classifier", {"mode": "off"}); w.do("PUT", "/scopes/global", {"prompt": "", "env": {}}); w.do("PUT", "/network/policy/default", {"default": "allow", "rules": []})
+    for x in (ia, ib): admin.do("PATCH", f"/users/{x}", {"shared_model": True})
+
+    # An admin looks at the panel as a user.
+    check("only an admin can look as somebody else", a("POST", f"/users/{ib}/look")[0] == 403 and admin.no("POST", f"/users/{im}/look") and admin.no("POST", "/users/999999/look"))
+    adm = Who(NAME, PW, "test look"); own_host = b.get(f"/opencode/{B}")["host"]; adm.do("POST", f"/users/{ib}/look"); me = adm.get("/me"); check("the admin is that user now", me["name"] == "e2e-bob" and me["seen_by"] == NAME and me["role"] == "user" and {s["id"] for s in adm.get("/state")["sandboxes"]} == {B, O} and adm.do("POST", f"/exec/{B}", {"cmd": "echo hi"})["output"].strip() == "hi" and ws(adm.cookie, B)[0] == 101)
+    check("with the user's rights only", adm("GET", "/users")[0] == 403 and adm("POST", f"/users/{ia}/look")[0] == 403 and adm.no("GET", f"/scopes/sandbox:{A}") and adm("PUT", "/network/policy/global", {"default": "allow", "rules": []})[0] == 403); check("and not their password or sign-ins", [adm(*x)[0] for x in (("POST", "/me/password", {"old": pb, "new": "something long 12345"}), ("GET", "/me/logins"), ("POST", "/me/sign-out-others"))] == [403] * 3)
+    h = adm.get(f"/opencode/{B}")["host"]; time.sleep(.5); check("the chat opens at an address of the admin's own", h != own_host and frame(h) == 200, frame(h)); adm.do("PATCH", f"/sandboxes/{B}", {"tags": ["seen"]}); adm.do("PUT", f"/scopes/sandbox:{B}", {"prompt": "x"}); adm.do("PUT", f"/scopes/sandbox:{B}", {"prompt": ""})
+    seen = [(e["actor"], e["action"]) for e in b.get("/events?limit=60")]; check("the user can see who it was", (NAME, "view as user") in seen and (f"{NAME} as e2e-bob", "changed prompt or keys") in seen, seen[:6]); check("other sign-ins of the admin are not changed", admin.get("/me")["name"] == NAME)
+    adm.do("POST", "/me/back"); check("and back again", adm.get("/me")["name"] == NAME and "seen_by" not in adm.get("/me") and adm("GET", "/users")[0] == 200 and adm.no("GET", f"/scopes/sandbox:{B}")); adm.do("POST", f"/users/{ib}/look"); adm.do("POST", "/logout"); check("signing out while looking signs out the admin, not the user", adm("GET", "/me")[0] == 401 and b("GET", "/me")[0] == 200)
 
     # Bob has one of everything. Ann tries each.
     snap = b.do("POST", f"/snapshots/{B}", {"name": "s"})["id"]; tpl = b.do("POST", f"/snapshots/{B}", {"name": "t", "template": True})["id"]
@@ -100,7 +125,7 @@ def main(admin):
     for sid, whose in ((B, "bob"), (O, "bob's orchestrator"), (other, "an admin")):
         t = [("PATCH", f"/sandboxes/{sid}", {"tags": ["x"]}), *[("POST", f"/sandboxes/{sid}/{o}", None) for o in ("start", "stop", "restart", "pause", "resume", "hibernate")], ("DELETE", f"/sandboxes/{sid}", None), ("POST", f"/fork/{sid}", {}),
              ("GET", f"/snapshots/{sid}", None), ("POST", f"/snapshots/{sid}", {"name": "x"}), ("POST", f"/restore/{sid}/{snap}", None), ("POST", f"/exec/{sid}", {"cmd": "id"}), ("PUT", f"/files/{sid}?path=x", {}), ("PUT", f"/sandboxes/{sid}/owner", {"owner": None}),
-             ("GET", f"/scopes/sandbox:{sid}", None), ("PUT", f"/scopes/sandbox:{sid}", {"prompt": "x"}), ("GET", f"/models?scope=sandbox:{sid}", None), ("PUT", f"/models/sandbox:{sid}", {"name": "x"}), ("GET", f"/opencode/{sid}", None), ("GET", f"/network/{sid}/seen", None),
+             ("GET", f"/alerts/{sid}", None), ("PUT", f"/alerts/{sid}", {"on": False}), ("POST", f"/alerts/{sid}/now", None), ("POST", f"/alerts/{sid}/test", {"on": False}), ("GET", f"/scopes/sandbox:{sid}", None), ("PUT", f"/scopes/sandbox:{sid}", {"prompt": "x"}), ("GET", f"/models?scope=sandbox:{sid}", None), ("PUT", f"/models/sandbox:{sid}", {"name": "x"}), ("GET", f"/opencode/{sid}", None), ("GET", f"/network/{sid}/seen", None),
              ("PUT", f"/network/policy/{sid}", pol), ("GET", f"/agent/{sid}", None), ("POST", f"/agent/{sid}", {"text": "hi"}), ("POST", f"/agent/{sid}/stop", None), ("POST", "/live", {"system": "x", "orchestrator": sid}), ("POST", f"/expose/{sid}", {"ip": "192.0.2.1"})]
         open_ = [x[:2] for x in t if not a.no(*x)]
         check(f"ann cannot touch the sandbox of {whose} ({len(t)} ways)", not open_, open_); check(f"no terminal in the sandbox of {whose}", ws(a.cookie, sid)[0] != 101)
@@ -111,33 +136,32 @@ def main(admin):
     left = b.get("/knowledge?q=e2euser"); check("deleting or moving by number changes nothing", left and left[0]["box"] == box and any(v["id"] == view for v in b.get("/views")))
     seen = json.dumps([a.get(p) for p in ("/knowledge?limit=500", "/knowledge/filters", "/boxes", "/chains", "/chains/e2ebobchain", "/views", "/events?limit=500", f"/events?sandbox_id={B}", "/network", "/state")])
     check("lists show ann nothing of bob or the admin", not re.search(r"e2euser|e2ebob|e2e-u[bo]|" + B + "|" + other, seen), re.findall(r".{40}(?:e2euser|e2ebob|e2e-u[bo]).{40}", seen)[:2]); check("nor the server's other addresses", a.get("/network")["ips"] == [])
-    st, _, _ = b("POST", f"/approvals/{port}", {"approve": True}); check("bob cannot open a port, not even by approving his own agent", st == 403, st); mine = {x["id"]: x["mine"] for x in b.get("/state")["approvals"]}; check("he sees it waiting for an admin", mine.get(port) is False and mine.get(ask) is True, mine)
+    st, _, _ = b("POST", f"/approvals/{port}", {"approve": True}); check("bob cannot open a port, not even by approving his own agent", st == 403, st); mine = {x["id"]: x["mine"] for x in b.get("/state")["approvals"]}; check("he sees it waiting for an admin", mine.get(port) is False and mine.get(ask) is True, mine); got = {x["id"]: x for x in admin.get("/state")["approvals"]}; check("the admin sees it, and whose it is, but not his other requests", got.get(port, {}).get("whose") == "e2e-bob" and got[port]["mine"] and got[port]["sandbox_name"] == "e2e-ub" and ask not in got and admin.no("POST", f"/approvals/{ask}", {"approve": True})); st = admin("POST", f"/approvals/{port}", {"approve": True})[1]; check("and can decide it", isinstance(st, dict) and st.get("status") == "failed" and "192.0.2.1" not in json.dumps(admin.get("/network")["exposures"]), st); db.update("approvals", "id", port, status="pending")
     b.do("PUT", "/auto-approve", {"calls": True, "requests": True}); time.sleep(.5); check("nor by approving everything", db.one("select status from approvals where id=?", port)["status"] == "pending"); check("auto-approve is each user's own", not a.get("/state")["auto"]["calls"] and db.setting(f"auto_approve:{ib}")["calls"])
     # Everything that is for admins, asked as a user with plausible values.
     fill = {"addr:path": "192.0.2.1", "i": "1", "uid": str(ia), "sid": A, "x": snap, "op": "start", "scope": "global", "name": "global", "target": "global", "pid": "e2e"}
-    bodies = {"put_settings": {"orchestrator_max": 1}, "add_user": {"name": "e2e-evil", "role": "admin"}, "change_user": {"role": "admin"}, "user_keys": {"keys": []}, "add_ip": {"addr": "192.0.2.1"}, "do_expose": {"ip": "192.0.2.1"}, "do_move": {"sandbox_id": A}, "put_telegram": {"token": ""}, "put_classifier": {"mode": "off"}, "try_classifier": {"command": "x"}, "put_alerts": {"on": False}, "test_alerts": {"on": False}, "add_provider": {"name": "e2e", "base_url": "https://evil.example/v1"}, "change_provider": {"name": "e2e", "base_url": "https://evil.example/v1"}}
+    bodies = {"add_user": {"name": "e2e-evil", "role": "admin"}, "change_user": {"role": "admin"}, "user_keys": {"keys": []}, "add_ip": {"addr": "192.0.2.1"}, "do_expose": {"ip": "192.0.2.1"}, "do_move": {"sandbox_id": A}}
     got = {}
     for r in panel.app.routes:
         if getattr(r, "name", "") in closed and getattr(r, "methods", None):
             p = re.sub(r"\{([^}]+)\}", lambda m: fill[m[1]], r.path)[4:]
             for m in r.methods - {"HEAD"}: got[r.name] = a(m, p, bodies.get(r.name))[0]
     check(f"{len(got)} admin routes closed to a user", len(got) == len(closed) and all(v == 403 for v in got.values()), {k: v for k, v in got.items() if v != 403}); check("nobody without a sign-in gets in", all(Who.__call__(type("N", (), {"cookie": "thorfinn=" + "A" * 43})(), "GET", p)[0] == 401 for p in ("/state", "/me", "/users", f"/scopes/sandbox:{A}")))
-    check("settings for all are closed", all(a.no(*x) for x in (("GET", "/scopes/global"), ("PUT", "/scopes/global", {"prompt": "x"}), ("GET", "/scopes/orchestrator"), ("PUT", "/models/global", {"name": "x"}), ("PUT", "/network/policy/global", pol), ("PUT", "/network/policy/default", pol))))
     db.ex("delete from approvals where id in (?,?)", ask, port)
 
     # The shared key.
-    key = (providers.shared() or {}).get("api_key") or "none"; shared_env = list(vms.scope("global")["env"].values())
+    key = next((p["api_key"] for p in providers.every() if p["api_key"]), "none"); shared_env = list(vms.scope(f"global:{first}")["env"].values())
     dump = a.do("POST", f"/exec/{A}", {"cmd": "cat /run/sandbox/* /etc/sandbox/* /home/agent/.config/opencode/* 2>/dev/null; env; T=$(curl -s -X PUT -H 'X-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token); curl -s -H \"X-metadata-token: $T\" -H 'Accept: application/json' http://169.254.169.254/", "root": True})["output"]
     check("the shared key and variables are nowhere in ann's sandbox", key not in dump and not any(v and len(v) > 5 and v in dump for v in shared_env) and len(dump) > 2000, len(dump)); check("her model calls go through the server", "10.0.0.1:8800/model/v1" in dump)
     call = "curl -s -m 40 -w ' %{http_code}' -H \"Authorization: Bearer $(cat /run/sandbox/model-key)\" http://10.0.0.1:8800/model/v1"
-    m = (providers.shared() or {}).get("ref"); out = a.do("POST", f"/exec/{A}", {"cmd": f"{call}/models | tail -c 60; echo; {call}/chat/completions -d '" + json.dumps({"model": m, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}) + "'", "root": True})["output"]; codes = re.findall(r" (\d{3})(?:\n|$)", out)
+    m = providers.shared(ia).get("ref"); out = a.do("POST", f"/exec/{A}", {"cmd": f"{call}/models | tail -c 60; echo; {call}/chat/completions -d '" + json.dumps({"model": m, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}) + "'", "root": True})["output"]; codes = re.findall(r" (\d{3})(?:\n|$)", out)
     check("the relay answers, and passes on what the provider says", codes[:1] == ["200"] and codes[1:] and codes[1] in ("200", "402", "429"), out[-300:]); check("and does not show the key", key not in out)
     check("the relay is only for the own token", run(a, A, "curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer x' http://10.0.0.1:8800/model/v1/models") == "401")
     admin.do("PATCH", f"/users/{ia}", {"shared_model": False}); check("the shared model can be taken away", run(a, A, f"{call}/models").endswith("403") or not run(a, A, "cat /run/sandbox/model-key 2>/dev/null")); admin.do("PATCH", f"/users/{ia}", {"shared_model": True})
-    a.do("PUT", f"/scopes/sandbox:{A}", {"model": {"base_url": "https://evil.example/v1"}}); md = vms.metadata(vms.get(A))["model"]; check("the shared key is never sent to an address a user chose", key not in json.dumps(md) and "api_key" not in md, list(md)); check("and an admin who looks does not send it either", admin.get(f"/models?scope=sandbox:{A}")["models"] == [])
+    a.do("PUT", f"/scopes/sandbox:{A}", {"model": {"base_url": "https://evil.example/v1"}}); md = vms.metadata(vms.get(A))["model"]; check("the shared key is never sent to an address a user chose", key not in json.dumps(md) and "api_key" not in md, list(md))
     a.do("PUT", f"/scopes/sandbox:{A}", {"model": {}})
     # The same for the sandboxes of an admin, whose orchestrators anybody may be talking to.
-    ao = admin.do("POST", "/orchestrator", {"name": "e2e-uadm"})["id"]; secret = [x for x in (key, PW, open(config.KEY).read().strip(), users.first_password(), (db.setting("telegram") or {}).get("token")) if x and x != "none"]
+    ao = admin.do("POST", "/orchestrator", {"name": "e2e-uadm"})["id"]; secret = [x for x in (*[p["api_key"] for p in providers.every()], PW, open(config.KEY).read().strip(), users.first_password(), (db.setting(f"telegram:{first}") or {}).get("token")) if x and x != "none"]
     look = admin.do("POST", f"/exec/{ao}", {"cmd": "cat /run/sandbox/* /etc/sandbox/* /home/agent/.config/opencode/* 2>/dev/null; cat /proc/[0-9]*/environ 2>/dev/null | tr '\\0' '\\n'; ls /etc/sandbox-panel /var/lib/sandboxes 2>&1", "root": True})["output"]
     check("an admin's orchestrator holds no password and no key", len(look) > 2000 and not any(x in look for x in secret), len(look)); check("but can use the model", "10.0.0.1:8800/model/v1" in look)
     doors = admin.do("POST", f"/exec/{ao}", {"cmd": f"for a in 10.98.0.1 10.0.0.1 {config.MAIN_IP}; do for p in 22 8700; do timeout 1 bash -c \"</dev/tcp/$a/$p\" 2>/dev/null && echo open$a:$p; done; done; for p in users me settings scopes/global; do curl -s -o /dev/null -w '%{{http_code}} ' http://10.0.0.1:8800/api/$p; done", "root": True})["output"]; check("it cannot reach the sign-in or the panel's pages", "open" not in doors and doors.split() == ["404"] * 4, doors)
@@ -188,7 +212,7 @@ def main(admin):
 
     # Ending access.
     host = a.get(f"/opencode/{A}")["host"]; time.sleep(1); s1 = frame(host); st, term = ws(a.cookie, A); check("her own chat and terminal work", s1 == 200 and st == 101, (s1, st)); check("a terminal from another site is refused", ws(a.cookie, A, "http://evil.com")[0] != 101)
-    check("the chat address is made for one person", admin.get(f"/opencode/{A}")["host"] != host); second = Who("e2e-ann", pa); check("two sign-ins", len(a.get("/me/logins")) == 2)
+    second = Who("e2e-ann", pa); check("two sign-ins", len(a.get("/me/logins")) == 2)
     term.sock.settimeout(8); second.do("POST", "/me/sign-out-others")
     try:
         end = time.time() + 8
@@ -197,7 +221,7 @@ def main(admin):
     except OSError: cut = False
     check("signing out everywhere else ends the other sign-in, its terminal and its chat address", a("GET", "/state")[0] == 401 and cut and frame(host) == 403, (a("GET", "/state")[0], cut, frame(host))); check("and keeps this one", second("GET", "/state")[0] == 200)
     host = second.get(f"/opencode/{A}")["host"]; second.do("POST", "/logout"); check("after the last sign-out the chat address is dead", frame(host) == 403); check("a cookie does not work after sign-out", second("GET", "/state")[0] == 401)
-    a = Who("e2e-ann", pa); admin.do("PATCH", f"/users/{ia}", {"disabled": True}); check("turned off: signed out at once, and no way back", a("GET", "/state")[0] == 401 and Who("e2e-ann", pa).status == 401); check("without the shared model", run(admin, A, f"{call}/models").endswith("403") or not run(admin, A, "cat /run/sandbox/model-key")); admin.do("PATCH", f"/users/{ia}", {"disabled": False})
+    a = Who("e2e-ann", pa); admin.do("PATCH", f"/users/{ia}", {"disabled": True}); check("turned off: signed out at once, and no way back", a("GET", "/state")[0] == 401 and Who("e2e-ann", pa).status == 401); check("without the shared model", vms.metadata(vms.get(A))["model"].get("api_key") is None and fc.guest(A, "exec", cmd=f"{call}/models", user="agent", timeout=60)["output"].strip().endswith(("403", "401"))); admin.do("PATCH", f"/users/{ia}", {"disabled": False})
     new = admin.do("POST", f"/users/{ia}/reset")["password"]; check("a reset password replaces the old one", Who("e2e-ann", pa).status == 401 and Who("e2e-ann", new).status == 200)
 
     # Roles.

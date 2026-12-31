@@ -76,11 +76,11 @@ def environment(sb):
     host = f"{os.cpu_count()} CPU threads and {os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') >> 30} GB of memory"
     if sb["role"] == "orchestrator":
         ips, me = [r["addr"] for r in db.q("select addr from ips order by addr")], users.get(sb["user_id"]) or {"role": "user", "max_sandboxes": 0, "max_mem_gb": 0}
-        d = Policy(**(db.setting("default_policy") or {}))
+        d = Policy(**(db.setting(f"default_policy:{sb['user_id']}") or {}))
         return "\n".join(["## Environment",
             f"- You run in your own small sandbox. You have no shell and no internet, only the panel's tools. Your sandbox id is {sb['id']}.",
             f"- One server holds all sandboxes: {host}, no GPU, no AVX2. `panel_get_environment` shows what is free now.",
-            f"- You may have up to {db.setting('orchestrator_max', 10)} sandboxes in total. Yours get 2 CPUs and 2048 MB unless you say otherwise (at most 4 and 8192), and hibernate after 24 hours unless you set `ttl_hours`.",
+            f"- You may have up to {db.setting('orchestrator_max:%s' % sb['user_id'], 10)} sandboxes in total. Yours get 2 CPUs and 2048 MB unless you say otherwise (at most 4 and 8192), and hibernate after 24 hours unless you set `ttl_hours`.",
             "- Your user may have other orchestrators. You see all sandboxes of your user, but only control your own and those the user made. They share the knowledge base and the sandbox limit.",
             "- Each sandbox is a virtual machine with Ubuntu 26.04, its own kernel and disk, root through sudo, and an opencode agent.",
             "- A fork copies memory, disk, running programs and the agent's conversation. It takes about a second. Snapshots can be restored.",
@@ -117,32 +117,27 @@ def _tool_list(sb):
 RELAY = f"http://10.0.0.1:{config.GW_API}/model/v1"
 
 
-def _model_and_env(sb, scopes, owner):
+def _model_and_env(sb, scopes):
     """Whoever controls an agent can read all that is in its sandbox. So no sandbox gets a shared key, not even one of an admin: model
-    calls go through the panel, which adds it. A sandbox can have an address and key of its own, which it uses directly.
-    The shared variables are for the sandboxes of admins."""
+    calls go through the panel, which adds it. A sandbox can have an address and key of its own, which it uses directly."""
     n = 2 if sb["template"] else 1
     env, own = {}, {}
-    admin = bool(owner and owner["role"] == "admin")
     for i, s in enumerate(scopes):
+        env.update(s["env"])
         if i >= len(scopes) - n:
-            env.update(s["env"])
             own.update({k: v for k, v in s["model"].items() if v})
-        elif admin:
-            env.update(s["env"])
     if own.get("base_url"):
         return env, own
-    m = providers.shared(own.get("name"), sb["role"] == "orchestrator")
-    if not m or not owner or owner["disabled"] or not (admin or owner["shared_model"]):
-        return env, {"name": m.get("ref", "")}
+    m = providers.shared(sb["user_id"], own.get("name"), sb["role"] == "orchestrator")
+    if not m:
+        return env, {"name": own.get("name", "")}
     return env, {"provider": "Shared models", "name": m["ref"], "base_url": RELAY, "api_key": sb["token"]}
 
 
 def metadata(sb):
     from . import classifier
-    scopes = [scope("global")] + ([scope("orchestrator")] if sb["role"] == "orchestrator" else []) + ([scope("template:" + sb["template"])] if sb["template"] else []) + [scope("sandbox:" + sb["id"])]
-    owner = users.get(sb["user_id"])
-    env, model = _model_and_env(sb, scopes, owner)
+    scopes = [scope(f"global:{sb['user_id']}")] + ([scope(f"orchestrator:{sb['user_id']}")] if sb["role"] == "orchestrator" else []) + ([scope("template:" + sb["template"])] if sb["template"] else []) + [scope("sandbox:" + sb["id"])]
+    env, model = _model_and_env(sb, scopes)
     prompt = "\n\n".join(([ORCH_PROMPT] if sb["role"] == "orchestrator" else [
         "You are an agent working for the user in an isolated sandbox. An orchestrator or the user gives you tasks. Finish them on your own, and end with a short, honest report of what you did and what is left."
     ]) + [environment(sb), KNOWLEDGE + ("" if sb["role"] == "orchestrator" else f"""
@@ -159,9 +154,9 @@ def metadata(sb):
     lim = (db.setting("model_limits") or {}).get(model.get("name"))
     if lim:
         model = {**model, "context": lim[0], "max_output": lim[1]}
-    # opencode offers every shared model, of all providers.
+    # opencode offers every model that the user can choose, of all providers.
     if model.get("base_url") == RELAY:
-        model = {**model, "all": db.setting("model_limits") or {}}
+        model = {**model, "all": providers.limits(sb["user_id"])}
     d = {"instance": {"id": sb["id"], "name": sb["name"], "role": sb["role"], "parent": sb["parent_id"] or "", "generation": sb["generation"],
                       "tags": json.loads(sb["tags"])},
          "prompt": prompt, "env": env, "model": model, "endpoint": {"url": f"http://10.0.0.1:{config.GW_API}", "token": sb["token"]},
@@ -173,10 +168,10 @@ def metadata(sb):
     return d
 
 
-def push_metadata(sid=None):
-    """Send the current metadata to running sandboxes. Their guest agents notice within about two seconds."""
+def push_metadata(sid=None, uid=None):
+    """Send the current metadata to running sandboxes: to one, to those of a user, or to all. Their guest agents notice within about two seconds."""
     failed = []
-    for s in db.q("select * from sandboxes where status in ('running','paused')" + (" and id=?" if sid else ""), *([sid] if sid else [])):
+    for s in db.q("select * from sandboxes where status in ('running','paused')" + (" and id=?" if sid else " and user_id=?" if uid else ""), *([sid or uid] if sid or uid else [])):
         try:
             fc.api(s["id"], "PUT", "/mmds", metadata(s))
         except Exception as e:
@@ -392,7 +387,7 @@ def create(name, vcpus=2, mem_mib=2048, disk_gib=20, policy=None, tags=(), templ
         if not t or t["user_id"] != user_id:       # also for admins: a disk made by somebody else must not get their keys
             raise Problem("No such template")
         src, disk_gib = f"{snap_dir(template)}/disk.ext4", max(disk_gib, t["disk_gib"])
-    policy = policy or Policy(**(db.setting("default_policy") or {}))
+    policy = policy or Policy(**(db.setting(f"default_policy:{user_id}") or {}))
     sb = _new_row(name=name, role=role, vcpus=vcpus, mem_mib=mem_mib, disk_gib=disk_gib, policy=policy.model_dump_json(), tags=json.dumps(list(tags)),
                   template=template, knowledge_scope=knowledge_scope, expires_at=time.time() + ttl if ttl else None, created_by=actor, owner=owner, user_id=user_id)
     sid = sb["id"]
@@ -638,7 +633,8 @@ def set_scope(name, prompt=None, env=None, model=None, push=True):
           name, new["prompt"], seal.close(json.dumps(new["env"]), "env " + name), seal.close(json.dumps(new["model"]), "model " + name), time.time())
     if new["prompt"] != old["prompt"]:
         db.insert("prompt_history", scope=name, prompt=new["prompt"], created_at=time.time())
-    return push_metadata(name.split(":", 1)[1] if name.startswith("sandbox:") else None) if push else []
+    kind, _, x = name.partition(":")
+    return [] if not push or kind == "template" else push_metadata(x) if kind == "sandbox" else push_metadata(uid=int(x))
 
 
 def reconcile():

@@ -1,6 +1,7 @@
 """People who use the panel: accounts, sign-in, limits and SSH keys.
 
-An admin sees and changes everything. A user has their own sandboxes, orchestrators, boxes and knowledge, and never sees those of others.
+Everybody has their own sandboxes, orchestrators, knowledge, model providers and settings, and never sees those of others. An admin also manages
+the users and the server, and can look at the panel as another user. What they do there is recorded with both names.
 Agents act for the user their sandbox belongs to, so an orchestrator is held to the same limits.
 
     sudo venv/bin/python -m panel.users reset NAME     from the backend folder: a new password for somebody who is locked out"""
@@ -9,6 +10,7 @@ from . import config, db, seal
 
 NAME = re.compile(r"[a-z][a-z0-9._-]{1,31}")
 RESERVED = {"user", "agent", "panel", "orchestrator", "classifier", "alerts", "auto-approve", "claude", "system", "root", "you", "deleted"}
+OWN = ("auto_approve", "classifier", "telegram", "default_policy", "orchestrator_max", "laya_last")      # settings that each user has
 LONG, IDLE = 7 * 86400, 2 * 86400       # a sign-in ends after a week, or after two days without use
 COOKIE = "thorfinn"
 SSH_USER, SSH_KEYS = "thorfinn", "/var/lib/thorfinn/.ssh/authorized_keys"
@@ -102,7 +104,7 @@ def add(name, role):
     with _lock:
         if db.one("select 1 from users where name=?", name):
             raise problem("That name is taken")
-        uid = db.insert("users", name=name, role=role, pw=h, must_change=1, epoch=secrets.token_hex(16), created_at=time.time())
+        uid = db.insert("users", name=name, role=role, pw=h, must_change=1, shared_model=0, epoch=secrets.token_hex(16), created_at=time.time())
     db.event("user", "add user", None, name=name, role=role)
     return {"user": view(get(uid)), "password": pw}
 
@@ -180,7 +182,16 @@ def remove(uid):
             db.ex(f"update {t} set user_id=? where user_id=?", me["id"], uid)
         db.ex("delete from views where user_id=?", uid)
         sign_out(uid)
-        db.ex("delete from settings where key=?", f"auto_approve:{uid}")
+        from . import providers
+        for p in providers.of(uid):
+            providers.remove(p["id"], uid)
+        for r in db.q("select key from settings where key like ?", f"%:{uid}"):
+            if r["key"].partition(":")[0] in OWN:
+                db.ex("delete from settings where key=?", r["key"])
+        for k in ("global", "orchestrator"):
+            db.ex("delete from scopes where scope=?", f"{k}:{uid}")
+            db.ex("delete from prompt_history where scope=?", f"{k}:{uid}")
+        db.ex("update logins set as_user=null where as_user=?", uid)
         db.ex("delete from users where id=?", uid)
     write_keys()
     db.event("user", "remove user", None, name=u["name"])
@@ -232,14 +243,34 @@ def check_again(u, pw):
 
 
 def signed_in(token):
-    """The user behind a cookie, with the id of this sign-in. None if it is not good any more."""
+    """The user behind a cookie, with the id of this sign-in. None if it is not good any more.
+    An admin who looks at the panel as somebody else is that user in every way, with their own account under "admin"."""
     if not token or len(token) > 100:
         return None
     now, h = time.time(), _digest(token)
-    r = db.one("select u.*, l.id login, l.seen_at login_seen from logins l join users u on u.id=l.user_id where l.id=? and l.expires_at>? and l.seen_at>? and u.disabled=0", h, now, now - IDLE)
+    r = db.one("select u.*, l.id login, l.seen_at login_seen, l.as_user from logins l join users u on u.id=l.user_id where l.id=? and l.expires_at>? and l.seen_at>? and u.disabled=0", h, now, now - IDLE)
     if r and r["login_seen"] < now - 60:
         db.ex("update logins set seen_at=? where id=?", now, h)
+    if r and r["as_user"] and r["role"] == "admin" and not r["must_change"] and (t := get(r["as_user"])):
+        return {**t, "must_change": 0, "login": r["login"], "admin": {"id": r["id"], "name": r["name"]}}
     return r
+
+
+def real(u):
+    """The id of the person who is signed in, also while they look at the panel as somebody else."""
+    return u["admin"]["id"] if u.get("admin") else u["id"]
+
+
+def look_as(uid):
+    """uid: whom to look as, or None to be yourself again."""
+    me = db.me.get()
+    who, t = real(me), need(uid) if uid else None
+    if uid and (me.get("admin") or uid == who):
+        raise problem("Go back to your own account first" if me.get("admin") else "That is you")
+    db.ex("update logins set as_user=? where id=?", uid, me["login"])
+    if t:       # both can see it in their Activity
+        for x in (who, uid):
+            db.insert("events", at=time.time(), actor=me["name"], sandbox_id=None, action="view as user", detail=json.dumps({"name": t["name"]}), user_id=x)
 
 
 def here(uid):
@@ -344,7 +375,7 @@ def seal_all():
     for r in db.q("select scope, env, model from scopes"):
         new = {k: seal.close(r[k], f"{k} {r['scope']}") for k in ("env", "model") if not r[k].startswith(seal.MARK)}
         todo += [("scopes", "scope", r["scope"], new)] if new else []
-    todo += [("settings", "key", r["key"], {"value": seal.close(r["value"], "setting " + r["key"])}) for r in db.q("select * from settings") if r["key"] in db.SEALED and not r["value"].startswith(seal.MARK)]
+    todo += [("settings", "key", r["key"], {"value": seal.close(r["value"], "setting " + r["key"])}) for r in db.q("select * from settings") if db.sealed(r["key"]) and not r["value"].startswith(seal.MARK)]
     if todo:
         with contextlib.closing(db.conn().cursor()) as c:
             c.execute("begin immediate")
@@ -377,6 +408,19 @@ def setup():
     if old is not None:
         db.set_setting(f"auto_approve:{first['id']}", old)
         db.ex("delete from settings where key='auto_approve'")
+    # Settings were for everybody once. They were made by the first admin, who keeps them.
+    for k in OWN[1:]:
+        if (v := db.setting(k)) is not None:
+            db.set_setting(f"{k}:{first['id']}", v)
+            db.ex("delete from settings where key=?", k)
+    from . import vms
+    for k in ("global", "orchestrator"):
+        if db.one("select 1 from scopes where scope=?", k):
+            s = vms.scope(k)
+            new = f"{k}:{first['id']}"
+            db.ex("insert or replace into scopes select ?, prompt, ?, ?, updated_at from scopes where scope=?", new, seal.close(json.dumps(s["env"]), "env " + new), seal.close(json.dumps(s["model"]), "model " + new), k)
+            db.ex("delete from scopes where scope=?", k)
+            db.ex("update prompt_history set scope=? where scope=?", new, k)
     if not db.setting("front_key"):
         db.set_setting("front_key", secrets.token_hex(32))
     write_keys()

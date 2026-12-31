@@ -23,7 +23,7 @@ def host(sid, u):
 
 
 def _whose(name, sid):
-    """The user that this address was made for, if they may still open the sandbox."""
+    """The user that this address was made for, if they may still open the sandbox. Admins get one of their own when they look as another user."""
     sb = db.one("select user_id from sandboxes where id=?", sid)
     for u in db.q("select id, epoch from users where disabled=0 and (role='admin' or id=?)", sb["user_id"]) if sb else []:
         if hmac.compare_digest(host(sid, u), name) and users.here(u["id"]):

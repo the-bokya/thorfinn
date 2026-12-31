@@ -2,7 +2,7 @@
 
 The session may only read (see the "alerts" agent in guest/sandbox-agent.py) and does not touch the orchestrator's own conversation.
 The bot token stays here: no sandbox gets it, and an orchestrator cannot choose who is written to."""
-import json, re, threading, time
+import re, threading, time
 import httpx
 from . import actions, db, vms
 
@@ -26,13 +26,13 @@ Look at the current state first with your tools: the sandboxes, what their agent
 Your whole last message is sent as it is, so write only the alert."""
 
 
-def token():
-    return (db.setting("telegram") or {}).get("token", "")
+def token(uid):
+    """Each user has a bot of their own."""
+    return (db.setting(f"telegram:{uid}") or {}).get("token", "")
 
 
-def call(method, tok=None, **body):
+def call(method, tok, **body):
     """Errors never name the address, because it has the token in it."""
-    tok = tok or token()
     if not tok:
         raise vms.Problem("Add a Telegram bot in Settings first")
     try:
@@ -46,36 +46,36 @@ def call(method, tok=None, **body):
     return d["result"]
 
 
-def set_bot(tok):
+def set_bot(uid, tok):
     if not tok:
-        db.set_setting("telegram", {})
+        db.set_setting(f"telegram:{uid}", {})
         return None
     if not re.fullmatch(r"\d{5,20}:[\w-]{30,80}", tok):
         raise vms.Problem("That does not look like a bot token. BotFather gives one like 123456789:ABC…")
     me = call("getMe", tok)
-    db.set_setting("telegram", {"token": tok, "name": me.get("username", "")})
+    db.set_setting(f"telegram:{uid}", {"token": tok, "name": me.get("username", "")})
     return me.get("username")
 
 
-def bot():
-    t = db.setting("telegram") or {}
+def bot(uid):
+    t = db.setting(f"telegram:{uid}") or {}
     return {"set": bool(t.get("token")), "name": t.get("name", "")}
 
 
-def chats():
+def chats(uid):
     """Chats the bot has heard from lately. Telegram has no list, so somebody must write to the bot or add it first."""
     out = {}
-    for u in call("getUpdates", limit=100, allowed_updates=["message", "channel_post", "my_chat_member"]):
+    for u in call("getUpdates", token(uid), limit=100, allowed_updates=["message", "channel_post", "my_chat_member"]):
         c = next((u[k]["chat"] for k in ("message", "channel_post", "my_chat_member") if k in u), None)
         if c:
             out[c["id"]] = {"id": str(c["id"]), "type": c["type"], "name": c.get("title") or " ".join(filter(None, (c.get("first_name"), c.get("last_name")))) or c.get("username") or str(c["id"])}
     return list(out.values())
 
 
-def send(chat, text):
+def send(uid, chat, text):
     for i in range(0, len(text), 4000):
         # Plain text and no previews: Telegram would otherwise open addresses that came out of a sandbox.
-        call("sendMessage", chat_id=chat, text=text[i:i + 4000], link_preview_options={"is_disabled": True})
+        call("sendMessage", token(uid), chat_id=chat, text=text[i:i + 4000], link_preview_options={"is_disabled": True})
 
 
 def get(sid):
@@ -89,7 +89,7 @@ def put(sid, on, chat, chat_name, every, about, quiet):
     if s["role"] != "orchestrator":
         raise vms.Problem("Only an orchestrator can send alerts")
     chat = chat.strip()
-    if on and not token():
+    if on and not token(s["user_id"]):
         raise vms.Problem("Add a Telegram bot in Settings first")
     if (on or chat) and not re.fullmatch(r"-?\d{1,20}|@\w{4,40}", chat):
         raise vms.Problem("Give a chat id such as 123456789 or -1001234567890, or a channel name such as @mychannel")
@@ -103,7 +103,7 @@ def test(sid, chat):
     s = vms.get(sid)
     if not re.fullmatch(r"-?\d{1,20}|@\w{4,40}", chat.strip()):
         raise vms.Problem("Give a chat first")
-    send(chat.strip(), f"Test from the sandbox panel. Alerts from {s['name']} will arrive here.")
+    send(s["user_id"], chat.strip(), f"Test from the sandbox panel. Alerts from {s['name']} will arrive here.")
 
 
 def write(sid):
@@ -169,14 +169,16 @@ def run(sid):
         if sid in _busy:
             return
         _busy.add(sid)
-    err, sent = None, False
+    err, sent, uid = None, False, None
     try:
-        if vms.get(sid)["status"] != "running":
+        s = vms.get(sid)
+        uid = s["user_id"]
+        if s["status"] != "running":
             raise vms.Problem("The orchestrator is not running")
         text = write(sid)
         a = db.one("select * from alerts where sandbox_id=?", sid)
         if a and text.strip(" .\n").upper() != NOTHING:
-            send(a["chat"], f"{vms.get(sid)['name']}\n\n{text}")
+            send(uid, a["chat"], f"{s['name']}\n\n{text}")
             sent = True
             db.ex("update alerts set last_at=?, last_text=? where sandbox_id=?", time.time(), text[:4000], sid)
         db.ex("update alerts set sent=sent+1 where sandbox_id=?", sid)
@@ -185,7 +187,7 @@ def run(sid):
         err = str(e)
     except Exception as e:
         err = f"The alert failed ({type(e).__name__})"
-        print("alerts", type(e).__name__, str(e)[:200].replace(token() or "\0", "…"), flush=True)
+        print("alerts", type(e).__name__, str(e)[:200].replace(token(uid) or "\0", "…"), flush=True)
     finally:
         db.ex("update alerts set error=?, pending=null where sandbox_id=?", err, sid)
         _busy.discard(sid)
@@ -202,9 +204,9 @@ def tick():
             threading.Thread(target=run, args=(a["sandbox_id"],), daemon=True).start()
 
 
-def stop_all():
+def stop_all(uid):
     """Stop all agents also means no new alerts."""
-    for a in db.q("select * from alerts where on_=1"):
+    for a in db.q("select a.* from alerts a join sandboxes s on s.id=a.sandbox_id where a.on_=1 and s.user_id=?", uid):
         db.ex("update alerts set on_=0, pending=null where sandbox_id=?", a["sandbox_id"])
         try:
             if a["session_id"]:

@@ -26,20 +26,20 @@ const mayUse = (state: State, id: string, sid: unknown) => { const s = state.san
 export function Request({ a, state }: { a: Approval; state: State }) {
   const [busy, setBusy] = useState(false)
   const { sandbox_id, command, resources, session: _s, request: _r, action, ...rest } = a.args as Record<string, unknown>
-  const name = state.sandboxes.find((s) => s.id === sandbox_id)?.name ?? str(sandbox_id)
+  const name = state.sandboxes.find((s) => s.id === sandbox_id)?.name ?? a.sandbox_name ?? str(sandbox_id)
   const decide = async (ok: boolean) => { setBusy(true); await act(ok ? "Approve" : "Reject", () => api("POST", `/approvals/${a.id}`, { approve: ok })); setBusy(false) }
   return (
     <div className="flex min-w-0 flex-col gap-1.5 rounded-lg border p-2.5 text-xs">
       <p className="font-medium">{a.action === "tool_call" ? `${name} wants to ${action === "shell" ? "run a command" : `use ${str(action)}`}` : `${a.action.replaceAll("_", " ")}${name && `: ${name}`}`}</p>
       <pre className="max-h-40 overflow-auto rounded bg-muted p-2 font-mono text-[11px] whitespace-pre-wrap">{a.action === "tool_call" ? str(command) || (resources as string[] | undefined)?.join("\n") : JSON.stringify(rest, null, 1)}</pre>
-      {a.reason && <p className="text-muted-foreground">{a.reason}</p>}
+      {a.whose && <p>Asked by an agent of <span className="font-medium">{a.whose}</span>.</p>}{a.reason && <p className="text-muted-foreground">{a.reason}</p>}
       <div className="flex items-center gap-1.5">{a.mine ? <Button size="sm" disabled={busy} onClick={() => decide(true)}><Icon of={Tick02Icon} />Approve</Button> : <span className="flex-1 text-muted-foreground">Waits for an admin</span>}<Button size="sm" variant="outline" disabled={busy} onClick={() => decide(false)}>Reject</Button></div>
     </div>
   )
 }
 
 /** Requests of one orchestrator, and checks on sandboxes it may control. */
-export const requestsOf = (state: State, id: string) => state.approvals.filter((a) => a.by_id === id || (!a.by_id && [null, undefined, id].includes(state.sandboxes.find((s) => s.id === a.args.sandbox_id)?.owner)))
+export const requestsOf = (state: State, id: string) => state.approvals.filter((a) => !a.whose && (a.by_id === id || (!a.by_id && [null, undefined, id].includes(state.sandboxes.find((s) => s.id === a.args.sandbox_id)?.owner))))
 
 function Approvals() {
   const { state, id } = useLive()
