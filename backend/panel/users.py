@@ -5,7 +5,7 @@ Agents act for the user their sandbox belongs to, so an orchestrator is held to 
 
     sudo venv/bin/python -m panel.users reset NAME     from the backend folder: a new password for somebody who is locked out"""
 import base64, contextlib, hashlib, hmac, json, os, re, secrets, struct, sys, threading, time
-from . import config, db
+from . import config, db, seal
 
 NAME = re.compile(r"[a-z][a-z0-9._-]{1,31}")
 RESERVED = {"user", "agent", "panel", "orchestrator", "classifier", "alerts", "auto-approve", "claude", "system", "root", "you", "deleted"}
@@ -38,11 +38,11 @@ def _scrypt(pw, salt):
 
 def hash_pw(pw):
     salt = secrets.token_bytes(16)
-    return f"scrypt16${salt.hex()}${_scrypt(pw, salt).hex()}"
+    return seal.close(f"scrypt16${salt.hex()}${_scrypt(pw, salt).hex()}", "password")
 
 
 def right(pw, stored):
-    _, salt, h = stored.split("$")
+    _, salt, h = seal.open_(stored, "password").split("$")
     return hmac.compare_digest(_scrypt(pw, bytes.fromhex(salt)).hex(), h)
 
 
@@ -133,8 +133,24 @@ def set_password(uid, pw, temporary, keep=None):
     u = need(uid)
     h = hash_pw(pw)
     db.update("users", "id", uid, pw=h, must_change=int(temporary))
+    forget_first(u["pw"])
     sign_out(uid, keep)
     db.event("user", "reset password" if temporary else "change password", None, name=u["name"])
+
+
+def first_password():
+    try:
+        with open(config.SECRET) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def forget_first(old):
+    """Deletes the file with the first password as soon as that password is replaced."""
+    pw = first_password()
+    if pw and right(pw, old):
+        os.unlink(config.SECRET)
 
 
 def reset(uid):
@@ -322,6 +338,23 @@ def write_keys():
 
 # ---- start ----------------------------------------------------------------------------------------------------
 
+def seal_all():
+    """Seals what was saved before there was a key, and leaves no trace of it in the database file."""
+    todo = [("users", "id", r["id"], {"pw": seal.close(r["pw"], "password")}) for r in db.q("select id, pw from users") if not r["pw"].startswith(seal.MARK)]
+    for r in db.q("select scope, env, model from scopes"):
+        new = {k: seal.close(r[k], f"{k} {r['scope']}") for k in ("env", "model") if not r[k].startswith(seal.MARK)}
+        todo += [("scopes", "scope", r["scope"], new)] if new else []
+    todo += [("settings", "key", r["key"], {"value": seal.close(r["value"], "setting " + r["key"])}) for r in db.q("select * from settings") if r["key"] in db.SEALED and not r["value"].startswith(seal.MARK)]
+    if todo:
+        with contextlib.closing(db.conn().cursor()) as c:
+            c.execute("begin immediate")
+            for t, k, x, new in todo:
+                db.update(t, k, x, **new)
+            c.execute("commit")
+        db.ex("vacuum")
+        db.ex("pragma wal_checkpoint(truncate)").fetchall()
+
+
 def setup():
     """Once: the first admin, who also gets everything made before there were users."""
     if "user_id" not in [r["name"] for r in db.q("select name from pragma_table_info('boxes')")]:      # names were unique for all, now for each user
@@ -329,12 +362,17 @@ def setup():
             c.executescript("""begin; alter table boxes rename to boxes_old;
                 create table boxes(id integer primary key, user_id integer, name text not null collate nocase, about text not null default '', created_at real, unique(user_id, name));
                 insert into boxes(id,name,about,created_at) select id,name,about,created_at from boxes_old; drop table boxes_old; commit;""")
+    seal_all()
     if not db.one("select 1 from users"):
-        db.insert("users", name="admin", role="admin", pw=hash_pw(open(config.SECRET).read().strip()), must_change=0, epoch=secrets.token_hex(16), created_at=time.time())
+        if not first_password():
+            raise SystemExit(f"There is no user yet, and no first password in {config.SECRET}")
+        db.insert("users", name="admin", role="admin", pw=hash_pw(first_password()), must_change=1, epoch=secrets.token_hex(16), created_at=time.time())
     first = db.one("select * from users where role='admin' order by id limit 1")
     for t in ("sandboxes", "snapshots", "boxes", "knowledge", "views"):
         db.ex(f"update {t} set user_id=? where user_id is null", first["id"])
     db.ex("update events set actor=? where actor='user'", first["name"])
+    if first_password() and not first["must_change"] and right(first_password(), first["pw"]):       # it is readable in a file, so ask for a new one
+        db.update("users", "id", first["id"], must_change=1)
     old = db.setting("auto_approve")
     if old is not None:
         db.set_setting(f"auto_approve:{first['id']}", old)

@@ -28,6 +28,7 @@ Every agent gets a small virtual machine of its own that you can throw away. For
 - **Live view.** A page about the current work, drawn by the orchestrator's model from real controls: message an agent, approve a command, stop it.
 - **Knowledge base.** Agents record facts, notes and state with a small command, `kb`. Entries have tags and boxes. Steps that led to one another form a chain, drawn as a graph.
 - **Network rules.** Allow or deny by domain, IP address and port, for all sandboxes or one. Public addresses and single ports can be attached to a sandbox.
+- **Model providers.** Add as many as you like, hosted or on your own server, and pick a model from any of them for each sandbox.
 - **Users and roles.** Admins manage the server. Users have their own sandboxes, orchestrators and knowledge, within limits, and do not see those of others.
 
 ## Screens
@@ -122,7 +123,7 @@ ssh you@your-server sudo cat /etc/sandbox-panel/password
 ssh -N -L 8700:127.0.0.1:8700 you@your-server
 ```
 
-Open <http://localhost:8700>, change the password, and add the model's address and key in Settings.
+Open <http://localhost:8700>. You are asked to choose your own password, and the file with the first one is then deleted. Add a model provider in Settings and choose a model.
 
 To let somebody else in, add them under Users, along with their public SSH key. That key opens a tunnel to the panel as the system user `thorfinn`, without a shell:
 
@@ -138,7 +139,8 @@ If you lock yourself out: `cd /opt/sandbox-panel/backend && sudo ../venv/bin/pyt
 - Each sandbox is a virtual machine with its own kernel, network namespace and jail. Sandboxes cannot reach each other or the server's own ports, apart from the gateway.
 - opencode's interface comes from inside the sandbox, so it is not trusted. It gets its own web origin and cannot call the panel.
 - Every request is checked for the user's role and for who owns the sandbox. Routes without a rule are for admins only.
-- Users do not get the shared model key. Their model calls go through the server, which adds it.
+- No sandbox gets the key of a shared model provider, not even one of an admin. Model calls go through the server, which adds it.
+- Password hashes, provider keys, variables and tokens are encrypted in the database with AES-256-GCM. The key is in `/etc/sandbox-panel/key`, for root only. Back it up apart from the database: one is useless without the other.
 - Passwords are hashed with scrypt. Sign-ins can be ended, and guessing is slowed down.
 
 Limits to know about:
@@ -146,7 +148,7 @@ Limits to know about:
 - **User accounts are new.** Their tests in `tests/users.py` pass, but they have seen little real use. Start with people you trust.
 - The panel runs as root, because it manages virtual machines and networks.
 - An agent has root inside its sandbox. The classifier and approvals are a help, not a wall. For hard limits use network rules.
-- Admins see everything, including other people's sandboxes. Anything in the sandbox of an admin can read the shared model key.
+- Admins see everything, including other people's sandboxes. Agents can read the variables of their sandbox, and a model key set for that sandbox alone.
 - What agents write in the knowledge base is their claim, not a fact. Other agents read it too, so one that was tricked can mislead the rest.
 - Nobody outside the project has audited it.
 

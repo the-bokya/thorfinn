@@ -1,7 +1,7 @@
 """Sandbox lifecycle: create, start, stop, pause, hibernate, snapshot, restore, fork, delete."""
 import ast, base64, hashlib, json, os, secrets, shutil, signal, subprocess, threading, time, uuid
 from collections import defaultdict
-from . import config, db, fc, net, users
+from . import config, db, fc, net, providers, seal, users
 from .policy import Policy
 
 _locks = defaultdict(threading.RLock)
@@ -32,7 +32,7 @@ def reflink(src, dst):
 
 def scope(name):
     r = db.one("select * from scopes where scope=?", name)
-    return {"prompt": r["prompt"], "env": json.loads(r["env"]), "model": json.loads(r["model"])} if r else {"prompt": "", "env": {}, "model": {}}
+    return {"prompt": r["prompt"], "env": json.loads(seal.open_(r["env"], "env " + name)), "model": json.loads(seal.open_(r["model"], "model " + name))} if r else {"prompt": "", "env": {}, "model": {}}
 
 
 KNOWLEDGE = """## Shared knowledge
@@ -117,34 +117,32 @@ def _tool_list(sb):
 RELAY = f"http://10.0.0.1:{config.GW_API}/model/v1"
 
 
-def _guest_user(sb, scopes, owner):
-    """Whoever has a sandbox can read all that is in it. So the sandboxes of a normal user get neither the shared variables nor
-    the shared key: their model calls go through the panel, which adds the key. Somebody with a key of their own uses it directly."""
-    mine = [s for s in scopes[-2 if sb["template"] else -1:]]
-    env, own, shared = {}, {}, {}
-    for s in mine:
-        env.update(s["env"])
-        own.update({k: v for k, v in s["model"].items() if v})
-    for s in scopes[:len(scopes) - len(mine)]:
-        shared.update({k: v for k, v in s["model"].items() if v})
-    if own.get("api_key") or own.get("base_url"):
-        return env, {k: v for k, v in own.items() if k in ("base_url", "api_key", "name", "provider")}
-    if not owner or owner["disabled"] or not owner["shared_model"] or not (shared.get("api_key") and shared.get("base_url")):
-        return env, {"name": own.get("name") or shared.get("name", "")}
-    return env, {"provider": shared.get("provider", ""), "name": own.get("name") or shared.get("name", ""), "base_url": RELAY, "api_key": sb["token"]}
+def _model_and_env(sb, scopes, owner):
+    """Whoever controls an agent can read all that is in its sandbox. So no sandbox gets a shared key, not even one of an admin: model
+    calls go through the panel, which adds it. A sandbox can have an address and key of its own, which it uses directly.
+    The shared variables are for the sandboxes of admins."""
+    n = 2 if sb["template"] else 1
+    env, own = {}, {}
+    admin = bool(owner and owner["role"] == "admin")
+    for i, s in enumerate(scopes):
+        if i >= len(scopes) - n:
+            env.update(s["env"])
+            own.update({k: v for k, v in s["model"].items() if v})
+        elif admin:
+            env.update(s["env"])
+    if own.get("base_url"):
+        return env, own
+    m = providers.shared(own.get("name"), sb["role"] == "orchestrator")
+    if not m or not owner or owner["disabled"] or not (admin or owner["shared_model"]):
+        return env, {"name": m.get("ref", "")}
+    return env, {"provider": "Shared models", "name": m["ref"], "base_url": RELAY, "api_key": sb["token"]}
 
 
 def metadata(sb):
     from . import classifier
     scopes = [scope("global")] + ([scope("orchestrator")] if sb["role"] == "orchestrator" else []) + ([scope("template:" + sb["template"])] if sb["template"] else []) + [scope("sandbox:" + sb["id"])]
     owner = users.get(sb["user_id"])
-    env, model = {}, {}
-    if owner and owner["role"] == "admin":
-        for s in scopes:
-            env.update(s["env"])
-            model.update({k: v for k, v in s["model"].items() if v})
-    else:
-        env, model = _guest_user(sb, scopes, owner)
+    env, model = _model_and_env(sb, scopes, owner)
     prompt = "\n\n".join(([ORCH_PROMPT] if sb["role"] == "orchestrator" else [
         "You are an agent working for the user in an isolated sandbox. An orchestrator or the user gives you tasks. Finish them on your own, and end with a short, honest report of what you did and what is left."
     ]) + [environment(sb), KNOWLEDGE + ("" if sb["role"] == "orchestrator" else f"""
@@ -161,8 +159,8 @@ def metadata(sb):
     lim = (db.setting("model_limits") or {}).get(model.get("name"))
     if lim:
         model = {**model, "context": lim[0], "max_output": lim[1]}
-    # opencode offers every model the key can use. The list belongs to the global provider.
-    if model.get("base_url") and model.get("base_url") in (scopes[0]["model"].get("base_url"), RELAY):
+    # opencode offers every shared model, of all providers.
+    if model.get("base_url") == RELAY:
         model = {**model, "all": db.setting("model_limits") or {}}
     d = {"instance": {"id": sb["id"], "name": sb["name"], "role": sb["role"], "parent": sb["parent_id"] or "", "generation": sb["generation"],
                       "tags": json.loads(sb["tags"])},
@@ -637,7 +635,7 @@ def set_scope(name, prompt=None, env=None, model=None, push=True):
     old = scope(name)
     new = {"prompt": old["prompt"] if prompt is None else prompt, "env": old["env"] if env is None else env, "model": old["model"] if model is None else model}
     db.ex("insert into scopes values(?,?,?,?,?) on conflict(scope) do update set prompt=excluded.prompt, env=excluded.env, model=excluded.model, updated_at=excluded.updated_at",
-          name, new["prompt"], json.dumps(new["env"]), json.dumps(new["model"]), time.time())
+          name, new["prompt"], seal.close(json.dumps(new["env"]), "env " + name), seal.close(json.dumps(new["model"]), "model " + name), time.time())
     if new["prompt"] != old["prompt"]:
         db.insert("prompt_history", scope=name, prompt=new["prompt"], created_at=time.time())
     return push_metadata(name.split(":", 1)[1] if name.startswith("sandbox:") else None) if push else []

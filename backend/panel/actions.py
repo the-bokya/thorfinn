@@ -495,8 +495,7 @@ def new_orchestrator(name=None, *, user_id):
     while name in names:
         k += 1
         name = f"{base}-{k}"
-    host = (vms.scope("global")["model"].get("base_url") or "").split("//")[-1].split("/")[0].split(":")[0]
-    pol = Policy(default="deny", rules=[{"action": "allow", "type": "domain", "value": host, "ports": "443", "note": "Model provider"}] if host else [])
+    pol = Policy(default="deny", rules=[])       # its model is reached through the panel, so it needs no internet at all
     return vms.create(name, vcpus=2, mem_mib=2048, disk_gib=10, policy=pol, role="orchestrator", knowledge_scope="all", user_id=user_id)
 
 

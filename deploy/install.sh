@@ -10,8 +10,9 @@ mkdir -p $D/pool bin /etc/sandbox-panel; chmod 711 $D; chmod 700 /etc/sandbox-pa
 # People other than the admin of the server get in as this user: it can open a tunnel to the panel and do nothing else.
 id thorfinn >/dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/thorfinn --shell /usr/sbin/nologin thorfinn
 install -d -m 755 -o root -g root /var/lib/thorfinn /var/lib/thorfinn/.ssh
-[ -s /etc/sandbox-panel/password ] || (umask 077; python3 -c 'import secrets;print(secrets.token_urlsafe(18))' > /etc/sandbox-panel/password)
+[ -e $D/panel.db ] || [ -s /etc/sandbox-panel/password ] || (umask 077; python3 -c 'import secrets;print(secrets.token_urlsafe(18))' > /etc/sandbox-panel/password)
 if [ ! -f $D/pool.img ]; then truncate -s 600G $D/pool.img; mkfs.xfs -q -m reflink=1 $D/pool.img; fi
+chmod 600 $D/pool.img       # the disks and memory of all sandboxes
 grep -q "$D/pool.img" /etc/fstab || echo "$D/pool.img $D/pool xfs loop,noatime,nofail 0 0" >> /etc/fstab
 systemctl daemon-reload; mountpoint -q $D/pool || mount $D/pool
 mkdir -p $D/pool/{images,vms,snaps,jail}; chmod 711 $D/pool $D/pool/*

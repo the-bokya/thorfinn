@@ -166,7 +166,7 @@ export function Settings({ state }: { state: State }) {
   const [confirm, ask] = useConfirm()
   return (
     <Page title="Settings">
-      {!state.model_ready && <Notice>Add a model API key.</Notice>}{error && <Problem>{error}</Problem>}
+      {!state.model_ready && <Notice>Add a provider and choose a model.</Notice>}{error && <Problem>{error}</Problem>}
       <div className="flex max-w-3xl flex-col gap-4">
         <Group title="Models, prompt and keys"><ScopeEditor scope="global" /></Group>
         <Group title="Approvals">{data ? <Classifier value={data.classifier} all={data.classifier_actions} /> : !error && <Loading />}<Row label="Auto-approve" info="For all your sandboxes. Each user decides this for their own. All of it is listed in Activity."><AutoApprove bare state={state} /></Row></Group>

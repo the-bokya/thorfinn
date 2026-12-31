@@ -1,10 +1,12 @@
 """Accounts, and what one user can reach of another. On the server: sudo venv/bin/python tests/users.py. Makes users e2e-* and removes them."""
-import http.client, json, os, re, subprocess, sys, time
+import http.client, json, os, re, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, "/opt/sandbox-panel/backend"); sys.path.insert(0, os.path.dirname(__file__))
 from panel import app as panel, db, users, vms
 from mock_model import __file__ as MOCK
-PW = os.environ.get("PW") or open("/etc/sandbox-panel/password").read().strip()
+from admin import NAME, PW
+from panel import config, providers, seal
 res = []
 
 
@@ -40,6 +42,11 @@ def frame(host):
     c = http.client.HTTPConnection("127.0.0.1", 8700, timeout=30); c.request("GET", "/api/session", headers={"Host": host + ":8700"}); return c.getresponse().status
 
 
+def guest_tool(sid, name):
+    from panel import guest_api
+    return guest_api.call_tool(vms.get(sid), name, {})
+
+
 def account(admin, name, role="user"):
     d = admin.do("POST", "/users", {"name": name, "role": role}); first = Who(name, d["password"])
     pw = "correct horse " + os.urandom(6).hex()
@@ -50,8 +57,10 @@ def account(admin, name, role="user"):
 
 
 def clean(admin):
+    for p in admin.get("/providers"):
+        if p["name"].startswith("e2e"): admin("DELETE", f"/providers/{p['id']}")
     for u in admin.get("/users"):
-        if u["name"].startswith("e2e-"):
+        if u["name"].startswith("e2e-") and not u["name"].startswith("e2e-adm-"):
             if u["role"] == "admin": admin("PATCH", f"/users/{u['id']}", {"role": "user"})
             admin("DELETE", f"/users/{u['id']}")
     for s in admin.get("/state")["sandboxes"]:
@@ -105,8 +114,8 @@ def main(admin):
     st, _, _ = b("POST", f"/approvals/{port}", {"approve": True}); check("bob cannot open a port, not even by approving his own agent", st == 403, st); mine = {x["id"]: x["mine"] for x in b.get("/state")["approvals"]}; check("he sees it waiting for an admin", mine.get(port) is False and mine.get(ask) is True, mine)
     b.do("PUT", "/auto-approve", {"calls": True, "requests": True}); time.sleep(.5); check("nor by approving everything", db.one("select status from approvals where id=?", port)["status"] == "pending"); check("auto-approve is each user's own", not a.get("/state")["auto"]["calls"] and db.setting(f"auto_approve:{ib}")["calls"])
     # Everything that is for admins, asked as a user with plausible values.
-    fill = {"addr:path": "192.0.2.1", "i": "1", "uid": str(ia), "sid": A, "x": snap, "op": "start", "scope": "global", "name": "global", "target": "global"}
-    bodies = {"put_settings": {"orchestrator_max": 1}, "add_user": {"name": "e2e-evil", "role": "admin"}, "change_user": {"role": "admin"}, "user_keys": {"keys": []}, "add_ip": {"addr": "192.0.2.1"}, "do_expose": {"ip": "192.0.2.1"}, "do_move": {"sandbox_id": A}, "put_telegram": {"token": ""}, "put_classifier": {"mode": "off"}, "try_classifier": {"command": "x"}, "put_alerts": {"on": False}, "test_alerts": {"on": False}}
+    fill = {"addr:path": "192.0.2.1", "i": "1", "uid": str(ia), "sid": A, "x": snap, "op": "start", "scope": "global", "name": "global", "target": "global", "pid": "e2e"}
+    bodies = {"put_settings": {"orchestrator_max": 1}, "add_user": {"name": "e2e-evil", "role": "admin"}, "change_user": {"role": "admin"}, "user_keys": {"keys": []}, "add_ip": {"addr": "192.0.2.1"}, "do_expose": {"ip": "192.0.2.1"}, "do_move": {"sandbox_id": A}, "put_telegram": {"token": ""}, "put_classifier": {"mode": "off"}, "try_classifier": {"command": "x"}, "put_alerts": {"on": False}, "test_alerts": {"on": False}, "add_provider": {"name": "e2e", "base_url": "https://evil.example/v1"}, "change_provider": {"name": "e2e", "base_url": "https://evil.example/v1"}}
     got = {}
     for r in panel.app.routes:
         if getattr(r, "name", "") in closed and getattr(r, "methods", None):
@@ -117,16 +126,49 @@ def main(admin):
     db.ex("delete from approvals where id in (?,?)", ask, port)
 
     # The shared key.
-    key = vms.scope("global")["model"].get("api_key") or "none"; shared_env = list(vms.scope("global")["env"].values())
+    key = (providers.shared() or {}).get("api_key") or "none"; shared_env = list(vms.scope("global")["env"].values())
     dump = a.do("POST", f"/exec/{A}", {"cmd": "cat /run/sandbox/* /etc/sandbox/* /home/agent/.config/opencode/* 2>/dev/null; env; T=$(curl -s -X PUT -H 'X-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token); curl -s -H \"X-metadata-token: $T\" -H 'Accept: application/json' http://169.254.169.254/", "root": True})["output"]
     check("the shared key and variables are nowhere in ann's sandbox", key not in dump and not any(v and len(v) > 5 and v in dump for v in shared_env) and len(dump) > 2000, len(dump)); check("her model calls go through the server", "10.0.0.1:8800/model/v1" in dump)
     call = "curl -s -m 40 -w ' %{http_code}' -H \"Authorization: Bearer $(cat /run/sandbox/model-key)\" http://10.0.0.1:8800/model/v1"
-    m = vms.scope("global")["model"].get("name"); out = a.do("POST", f"/exec/{A}", {"cmd": f"{call}/models | tail -c 60; echo; {call}/chat/completions -d '" + json.dumps({"model": m, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}) + "'", "root": True})["output"]; codes = re.findall(r" (\d{3})(?:\n|$)", out)
+    m = (providers.shared() or {}).get("ref"); out = a.do("POST", f"/exec/{A}", {"cmd": f"{call}/models | tail -c 60; echo; {call}/chat/completions -d '" + json.dumps({"model": m, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]}) + "'", "root": True})["output"]; codes = re.findall(r" (\d{3})(?:\n|$)", out)
     check("the relay answers, and passes on what the provider says", codes[:1] == ["200"] and codes[1:] and codes[1] in ("200", "402", "429"), out[-300:]); check("and does not show the key", key not in out)
     check("the relay is only for the own token", run(a, A, "curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer x' http://10.0.0.1:8800/model/v1/models") == "401")
     admin.do("PATCH", f"/users/{ia}", {"shared_model": False}); check("the shared model can be taken away", run(a, A, f"{call}/models").endswith("403") or not run(a, A, "cat /run/sandbox/model-key 2>/dev/null")); admin.do("PATCH", f"/users/{ia}", {"shared_model": True})
     a.do("PUT", f"/scopes/sandbox:{A}", {"model": {"base_url": "https://evil.example/v1"}}); md = vms.metadata(vms.get(A))["model"]; check("the shared key is never sent to an address a user chose", key not in json.dumps(md) and "api_key" not in md, list(md)); check("and an admin who looks does not send it either", admin.get(f"/models?scope=sandbox:{A}")["models"] == [])
     a.do("PUT", f"/scopes/sandbox:{A}", {"model": {}})
+    # The same for the sandboxes of an admin, whose orchestrators anybody may be talking to.
+    ao = admin.do("POST", "/orchestrator", {"name": "e2e-uadm"})["id"]; secret = [x for x in (key, PW, open(config.KEY).read().strip(), users.first_password(), (db.setting("telegram") or {}).get("token")) if x and x != "none"]
+    look = admin.do("POST", f"/exec/{ao}", {"cmd": "cat /run/sandbox/* /etc/sandbox/* /home/agent/.config/opencode/* 2>/dev/null; cat /proc/[0-9]*/environ 2>/dev/null | tr '\\0' '\\n'; ls /etc/sandbox-panel /var/lib/sandboxes 2>&1", "root": True})["output"]
+    check("an admin's orchestrator holds no password and no key", len(look) > 2000 and not any(x in look for x in secret), len(look)); check("but can use the model", "10.0.0.1:8800/model/v1" in look)
+    doors = admin.do("POST", f"/exec/{ao}", {"cmd": f"for a in 10.98.0.1 10.0.0.1 {config.MAIN_IP}; do for p in 22 8700; do timeout 1 bash -c \"</dev/tcp/$a/$p\" 2>/dev/null && echo open$a:$p; done; done; for p in users me settings scopes/global; do curl -s -o /dev/null -w '%{{http_code}} ' http://10.0.0.1:8800/api/$p; done", "root": True})["output"]; check("it cannot reach the sign-in or the panel's pages", "open" not in doors and doors.split() == ["404"] * 4, doors)
+    said = json.dumps([guest_tool(ao, n) for n in ("get_environment", "list_sandboxes", "search_knowledge")]); check("its tools tell no password or key", not any(x in said for x in secret) and "scrypt" not in said and seal.MARK not in said)
+    raw = b"".join(open(config.DB + x, "rb").read() for x in ("", "-wal") if os.path.exists(config.DB + x)); check("the database files hold none of them in the clear", not any(x.encode() in raw for x in secret) and b"scrypt16$" not in raw, [i for i, x in enumerate(secret) if x.encode() in raw])
+    check("the key file is for root only", os.stat(config.KEY).st_mode & 0o777 == 0o600 and os.stat(config.KEY).st_uid == 0)
+    h = db.one("select pw from users where id=?", ia)["pw"]
+    try: seal.open_(h, "setting telegram"); moved = True
+    except RuntimeError: moved = False
+    check("a sealed value opens only where it belongs", h.startswith(seal.MARK) and not moved)
+
+    # Several providers: each call goes to the right one, with its key and its own name for the model.
+    got = []
+    def fake(name, models):
+        class P(BaseHTTPRequestHandler):
+            def log_message(s, *a): pass
+            def send(s, code, d): d = json.dumps(d).encode(); s.send_response(code); s.send_header("Content-Type", "application/json"); s.send_header("Content-Length", str(len(d))); s.end_headers(); s.wfile.write(d)
+            def do_GET(s): s.send(200 if s.headers.get("Authorization") == f"Bearer key-of-{name}-123456" else 401, {"data": [{"id": x, "context_length": 9000, "max_output_tokens": 900} for x in models]})
+            def do_POST(s): b = json.loads(s.rfile.read(int(s.headers["Content-Length"]))); got.append((name, s.headers.get("Authorization"), b["model"])); s.send(200, {"choices": [{"message": {"role": "assistant", "content": "from " + name}}]})
+        h = ThreadingHTTPServer(("127.0.0.1", 0), P); threading.Thread(target=h.serve_forever, daemon=True).start(); return f"http://127.0.0.1:{h.server_port}/v1"
+    one, two = fake("one", ["alpha", "maker/beta"]), fake("two", ["alpha"]); before = [p["id"] for p in admin.get("/providers")]; default = admin.get("/models")["current"]
+    st, d, _ = admin("POST", "/providers", {"name": "e2e one", "base_url": one, "api_key": "wrong"}); check("a wrong key is noticed", st == 400 and "key" in d["detail"], d); check("so is an address that is not safe", all(admin("POST", "/providers", {"name": "e2e", "base_url": x})[0] == 400 for x in ("http://example.org/v1", "https://user:pw@example.org/v1", "file:///etc/passwd", "http://10.0.0.1:80/v1")))
+    p1 = admin.do("POST", "/providers", {"name": "e2e one", "base_url": one, "api_key": "key-of-one-123456"})["id"]; p2 = admin.do("POST", "/providers", {"name": "e2e two", "base_url": two + "/", "api_key": "key-of-two-123456", "models": ["typed"]})["id"]
+    refs = {x["id"] for x in a.get("/models")["models"]}; check("models of both are offered, also to a user", {f"{p1}/alpha", f"{p1}/maker/beta", f"{p2}/alpha", f"{p2}/typed"} <= refs and admin.get("/models")["current"] == default, [x for x in refs if "e2e" in x])
+    listed = json.dumps(admin.get("/providers")); check("keys are masked for admins too", "key-of" not in listed)
+    a.do("PUT", f"/models/sandbox:{A}", {"name": f"{p2}/alpha"}); md = vms.metadata(vms.get(A))["model"]; check("a sandbox can use the second one", md["name"] == f"{p2}/alpha" and md["base_url"] == vms.RELAY and f"{p1}/maker/beta" in md["all"] and md["context"] == 9000, {k: v for k, v in md.items() if k not in ("all", "api_key")})
+    ask1 = lambda ref: run(a, A, f"curl -s -m 20 -H \"Authorization: Bearer $(cat /run/sandbox/token)\" http://10.0.0.1:8800/model/v1/chat/completions -d '{json.dumps({'model': ref, 'messages': []})}'")
+    texts = [ask1(f"{p1}/maker/beta"), ask1(f"{p2}/alpha")]; check("each call reaches its provider", "from one" in texts[0] and "from two" in texts[1] and got == [("one", "Bearer key-of-one-123456", "maker/beta"), ("two", "Bearer key-of-two-123456", "alpha")], (texts, got)); check("and neither key is in the sandbox", "key-of-" not in json.dumps(vms.metadata(vms.get(A))) and "key-of-" not in "".join(texts))
+    check("a saved key does not go to a new address", admin("PUT", f"/providers/{p1}", {"name": "e2e one", "base_url": two})[0] == 400 and admin("PUT", f"/providers/{p1}", {"name": "e2e uno", "base_url": one})[0] == 200)
+    check("nor on a sandbox", a("PUT", f"/scopes/sandbox:{A}", {"model": {"api_key": "own-key-123456789", "base_url": "https://one.example/v1", "name": "x"}})[0] == 200 and a("PUT", f"/scopes/sandbox:{A}", {"model": {"api_key": panel.MASK, "base_url": "https://two.example/v1", "name": "x"}})[0] == 400)
+    a.do("PUT", f"/scopes/sandbox:{A}", {"model": {"name": f"{p2}/alpha"}}); [admin.do("DELETE", f"/providers/{x}") for x in (p1, p2)]; check("removing one falls back to the default model", vms.metadata(vms.get(A))["model"]["name"] == default and [p["id"] for p in admin.get("/providers")] == before and admin.get("/models")["current"] == default)
 
     # Agents are held to their user.
     from panel import guest_api
@@ -187,11 +229,11 @@ def main(admin):
     # Removing somebody.
     n = db.one("select count(*) c from knowledge where user_id=?", ib)["c"]; admin.do("DELETE", f"/users/{ib}"); gone = not db.q("select 1 from sandboxes where user_id=?", ib) and not db.q("select 1 from snapshots where user_id=?", ib) and not os.path.exists(vms.snap_dir(tpl))
     check("removing a user removes their machines and keeps what was learned", gone and n and db.one("select user_id from knowledge where id=?", k["id"])["user_id"] == me)
-    log = [e["action"] for e in admin.get("/events?limit=300") if e["actor"] == "admin"]; check("it is all in Activity, by name", {"add user", "change user", "reset password", "change SSH keys", "remove user"} <= set(log), set(log)); check("no password in Activity", new not in json.dumps(admin.get("/events?limit=500")))
+    log = [e["action"] for e in admin.get("/events?limit=300") if e["actor"] == NAME]; check("it is all in Activity, by name", {"add user", "change user", "reset password", "change SSH keys", "remove user"} <= set(log), set(log)); check("no password in Activity", new not in json.dumps(admin.get("/events?limit=500")))
 
 
 if __name__ == "__main__":
-    admin = Who("admin", PW, "test admin")
+    admin = Who(NAME, PW, "test admin")
     assert admin.status == 200, admin.said
     clean(admin)
     try: main(admin)

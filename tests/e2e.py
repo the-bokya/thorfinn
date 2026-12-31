@@ -3,7 +3,7 @@ import http.client, json, os, sys, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, "/opt/sandbox-panel/backend")
 from panel.config import MAIN_IP as MAIN
-PW = os.environ.get("PW") or open("/etc/sandbox-panel/password").read().strip()      # of the user "admin"
+from admin import NAME, PW
 cookie, results, made = "", [], []
 OUT = threading.Lock()
 
@@ -94,7 +94,7 @@ def t_files():
     run(a, "ln -s /etc ~/work/etc"); check("links do not reach system files", put(a, "etc/evil", b"x")[0] == 400 and run(a, "ls /etc/evil")[0] != 0)
     k = socket.create_connection(("127.0.0.1", 8700)); k.sendall(f"PUT /api/files/{a}?path=cut HTTP/1.1\r\nHost: localhost:8700\r\nCookie: {cookie}\r\nContent-Length: 1000000\r\n\r\n".encode() + b"x" * 5000); time.sleep(.5); k.close(); time.sleep(1.5)
     check("a cut-off upload leaves nothing", run(a, "ls ~/work | grep -c cut")[1] == "0")
-    o = next(s["id"] for s in call("GET", "/api/state")["sandboxes"] if s["role"] == "orchestrator")
+    o = call("POST", "/api/orchestrator", {"name": "e2e-hand"})["id"]; made.append(o)
     call("PUT", f"/api/sandboxes/{a}/owner", {"owner": o}); had = get(a)["owner"]; call("PUT", f"/api/sandboxes/{a}/owner", {"owner": None}); check("hand over and back", had == o and get(a)["owner"] is None)
     check("only to an orchestrator", call("PUT", f"/api/sandboxes/{a}/owner", {"owner": a}, ok=False)[0] == 400 and put(o, "x", b"x")[0] == 400)
 
@@ -202,7 +202,7 @@ def t_meta():
 
 
 if __name__ == "__main__":
-    st, _, r = call("POST", "/api/login", {"name": "admin", "password": PW}, ok=False); cookie = r.getheader("Set-Cookie").split(";")[0]
+    st, _, r = call("POST", "/api/login", {"name": NAME, "password": PW}, ok=False); cookie = r.getheader("Set-Cookie").split(";")[0]
     only = sys.argv[1:]; groups = [g for g in (t_auth, t_life, t_full, t_net, t_meta, t_know, t_files, t_orch) if not only or g.__name__[2:] in only]
     def go(g):
         try: g()

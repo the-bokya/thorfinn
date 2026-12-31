@@ -3,7 +3,7 @@ import base64, json, os, subprocess, sys, time, traceback
 sys.path.insert(0, os.path.dirname(__file__)); sys.argv = ["x"]
 import e2e
 from e2e import call, check, get, new, run
-_, _, r = call("POST", "/api/login", {"name": "admin", "password": e2e.PW}, ok=False); e2e.cookie = r.getheader("Set-Cookie").split(";")[0]
+_, _, r = call("POST", "/api/login", {"name": e2e.NAME, "password": e2e.PW}, ok=False); e2e.cookie = r.getheader("Set-Cookie").split(";")[0]
 MOCK = base64.b64encode(open(os.path.join(os.path.dirname(__file__), "mock_model.py"), "rb").read()).decode()
 MODEL = {"provider": "Test", "base_url": "http://127.0.0.1:9999/v1", "name": "mock", "api_key": "test-key-one-123"}
 

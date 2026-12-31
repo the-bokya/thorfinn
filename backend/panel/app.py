@@ -1,4 +1,4 @@
-import asyncio, hashlib, ipaddress, json, os, re, struct, threading, time
+import asyncio, ipaddress, json, os, re, struct, threading, time
 from contextlib import asynccontextmanager
 import httpx, uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket
@@ -7,7 +7,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.requests import HTTPConnection
 from typing import Literal
-from . import actions, alerts, classifier, config, db, fc, front, guest_api, live, mail, net, stats, users, vms
+from . import actions, alerts, classifier, config, db, fc, front, guest_api, live, mail, net, providers, seal, stats, users, vms
 from .policy import Policy
 
 PORT = 8700
@@ -315,7 +315,7 @@ def state():
             "host": {"mem_total": mem["MemTotal"] // 1024, "mem_free": mem["MemAvailable"] // 1024, "disk_total": st.f_blocks * st.f_frsize >> 30,
                      "disk_free": st.f_bavail * st.f_frsize >> 30, "cpus": os.cpu_count(), "cpu": stats.host, "cpu_history": list(stats.past)},
             "auto": actions.auto(u["id"]),
-            "model_ready": bool(vms.scope("global")["model"].get("api_key")) and (uid is None or bool(u["shared_model"]))}
+            "model_ready": bool(providers.shared()) and (uid is None or bool(u["shared_model"]))}
 
 
 class Create(BaseModel):
@@ -560,52 +560,65 @@ def put_scope(name: str, b: Scope):
     if env is not None:
         _env(env)
         env = {k: old["env"].get(k, "") if v.startswith(MASK) else v for k, v in env.items()}
+    if model is not None and name in ("global", "orchestrator"):
+        model = {"name": model.get("name", "")}         # addresses and keys belong to the providers
     if model is not None:
         if model.get("api_key", "").startswith(MASK):
             model["api_key"] = old["model"].get("api_key", "")
         if model.get("base_url") and not model["base_url"].startswith(("https://", "http://127.0.0.1:")):
             raise vms.Problem("The model address must start with https:// (or http://127.0.0.1: for a model inside the sandbox)")
+        if model.get("api_key") and not model.get("base_url"):
+            raise vms.Problem("Give the address that this key is for")
+        if model.get("api_key") and model["api_key"] == old["model"].get("api_key") and model["base_url"] != old["model"].get("base_url"):
+            raise vms.Problem("Enter the key again to use another address")
     failed = vms.set_scope(name, b.prompt, env, model)
     db.event("user", "changed prompt or keys", name[8:] if name.startswith("sandbox:") else None, scope=name)
     return {"ok": True, "failed": failed}
 
 
-_models = {}
-
-
 @app.get("/api/models")
 def models(scope: str = "global"):
-    """Models the provider offers for this scope's key. Cached for ten minutes."""
-    if db.uid() is not None:         # the server fetches nothing from an address that a user chose, and never sends the shared key there
-        m = vms.scope("global")["model"]
-        name = m.get("name", "") if scope == "global" else vms.scope(_scope(scope))["model"].get("name") or m.get("name", "")
-        if scope != "global" and vms.scope(scope)["model"].get("base_url") or not db.me.get()["shared_model"]:
-            return {"models": [], "current": name}
-        m = {**m, "name": name}
-    else:
-        g, o = vms.scope("global")["model"], {k: v for k, v in vms.scope(_scope(scope))["model"].items() if v}
-        m = {**g, **o}
-        if scope not in ("global", "orchestrator") and o.get("base_url", g.get("base_url")) != g.get("base_url") and not (
-                o.get("api_key") and users.is_admin((db.one("select user_id from sandboxes where id=?", scope.partition(":")[2]) or {}).get("user_id"))):
-            return {"models": [], "current": m.get("name", "")}      # the same when an admin looks at a user's sandbox
-    if not (m.get("base_url") and m.get("api_key")):
-        return {"models": [], "current": m.get("name", "")}
-    at = (m["base_url"], hashlib.sha256(m["api_key"].encode()).hexdigest())
-    if at not in _models or _models[at][0] < time.time() - 600:
-        try:
-            r = httpx.get(m["base_url"].rstrip("/") + "/models", headers={"Authorization": "Bearer " + m["api_key"]}, timeout=15)
-            r.raise_for_status()
-            d = [{"id": str(x["id"]), "input": (x.get("pricing") or {}).get("input_per_m"), "output": (x.get("pricing") or {}).get("output_per_m"),
-                  "context": x.get("context_length"), "max_output": x.get("max_output_tokens")} for x in r.json()["data"]]
-        except Exception as e:
-            raise vms.Problem(f"Could not load the model list: {type(e).__name__}")
-        _models[at] = (time.time(), sorted(d, key=lambda x: x["id"]))
-        old = db.setting("model_limits") or {}
-        new = {**old, **{x["id"]: [x["context"], x["max_output"]] for x in d if x["context"] and x["max_output"]}}
-        if new != old:
-            db.set_setting("model_limits", new)
-            threading.Thread(target=vms.push_metadata, daemon=True).start()
-    return {"models": _models[at][1], "current": m.get("name", "")}
+    """The shared models, of all providers. For a sandbox with an address of its own, only the name that is set."""
+    m = vms.scope(_scope(scope) if scope != "global" else scope)["model"]
+    if scope not in ("global", "orchestrator") and m.get("base_url"):       # nothing is fetched from an address set on a sandbox
+        return {"models": [], "current": m.get("name", ""), "failed": {}}
+    current = providers.shared(m.get("name"), scope == "orchestrator").get("ref", "")
+    if db.uid() is not None and not db.me.get()["shared_model"]:
+        return {"models": [], "current": current, "failed": {}}
+    out, failed = providers.offer()
+    return {"models": out, "current": current, "failed": failed if db.uid() is None else {}}
+
+
+class Provider(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    base_url: str = Field(max_length=300)
+    api_key: str | None = Field(None, max_length=500)       # left out: the saved one stays
+    models: list[str] = Field([], max_length=200)
+
+
+@app.get("/api/providers")
+def list_providers():
+    return [{**p, "api_key": MASK + p["api_key"][-4:] if len(p["api_key"]) > 12 else MASK if p["api_key"] else ""} for p in providers.every()]
+
+
+@app.post("/api/providers")
+def add_provider(b: Provider):
+    pid = providers.add(b.name, b.base_url, b.api_key or "", b.models)
+    providers.offer()
+    return {"id": pid}
+
+
+@app.put("/api/providers/{pid}")
+def change_provider(pid: str, b: Provider):
+    providers.change(pid, b.name, b.base_url, b.api_key, b.models)
+    providers.offer()
+    return {"ok": True}
+
+
+@app.delete("/api/providers/{pid}")
+def remove_provider(pid: str):
+    providers.remove(pid)
+    return {"ok": True, "failed": vms.push_metadata()}
 
 
 class Pick(BaseModel):
@@ -959,11 +972,11 @@ def chain(name: str):
 
 @app.post("/api/views/generate")
 async def generate(b: Ask):
-    m, uid = vms.scope("global")["model"], db.uid()
+    m, uid = providers.shared(), db.uid()
     if not db.me.get()["shared_model"] and uid is not None:
         raise vms.Problem("An admin has not given you the shared model, which draws views")
-    if not (m.get("api_key") and m.get("name") and m.get("base_url")):
-        raise vms.Problem("Set a model and API key in Settings first")
+    if not m:
+        raise vms.Problem("Choose a model in Settings first")
     # What shares most words with the question comes first, then the newest.
     words = {w for w in re.findall(r"[a-z0-9]{3,}", (b.question + " " + b.request).lower())}
     found = [i for i in actions.search_knowledge(limit=400, uid=uid, box=b.box, tags=b.tags) if i["kind"] not in ("step", "link")]
@@ -984,7 +997,7 @@ async def generate(b: Ask):
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10)) as c:
                 for effort in (tries := live.efforts(m["name"])):     # thinking first takes a minute and does not draw better
-                    async with c.stream("POST", m["base_url"].rstrip("/") + "/chat/completions", headers={"Authorization": "Bearer " + m["api_key"]},
+                    async with c.stream("POST", m["base_url"].rstrip("/") + "/chat/completions", headers=providers.head(m),
                                         json={"model": m["name"], "messages": msgs, "stream": True, "temperature": 0.3, **({"reasoning_effort": effort} if effort else {})}) as r:
                         if r.status_code in (400, 422) and effort != tries[-1]:
                             continue
@@ -1105,7 +1118,9 @@ if os.path.isdir(WEB):
 def main():
     global KEY
     db.init()
+    seal.start(may_create=not any((db.one(f"select 1 from {t} where {c} like 'sealed1:%' limit 1") for t, c in (("users", "pw"), ("scopes", "model"), ("settings", "value")))))
     users.setup()
+    providers.setup()
     users.cut = front.cut
     KEY = bytes.fromhex(db.setting("front_key"))
     net.setup()

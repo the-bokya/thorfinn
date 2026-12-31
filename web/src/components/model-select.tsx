@@ -1,20 +1,23 @@
-import { NativeSelect, NativeSelectOption as O } from "@/components/ui/native-select"
+import { NativeSelect, NativeSelectOptGroup, NativeSelectOption as O } from "@/components/ui/native-select"
 import { Input } from "@/components/ui/input"
 import { act, api, usePoll } from "@/lib/api"
 
-type M = { id: string; input: number | null; output: number | null }
+type M = { id: string; name: string; provider: string; input: number | null; output: number | null }
+export type Models = { models: M[]; current: string; failed: Record<string, string> }
 const price = (m: M) => (m.input != null && m.output != null ? ` ($${m.input} in, $${m.output} out per 1M)` : "")
+const One = (m: M) => <O key={m.id} value={m.id}>{m.name}{price(m)}</O>
 
-/** Models from the provider. Falls back to typing the name if the list cannot be loaded. */
+/** The shared models of all providers. Falls back to typing the name if there is no list. */
 export function ModelSelect({ scope, value, onPick, inherit, base = "global" }: { base?: string; scope: string; value: string; onPick: (name: string) => void; inherit?: boolean }) {
-  const { data, error } = usePoll<{ models: M[]; current: string }>(`/models?scope=${scope}`, 600_000)
-  const main = usePoll<{ current: string }>(inherit || scope !== "global" ? `/models?scope=${base}` : null, 600_000).data
-  if (error || data?.models.length === 0) return <Input value={value} placeholder="Model name" title={error ?? "Save an API address and key to get a list"} onChange={(e) => onPick(e.target.value)} />
+  const { data, error } = usePoll<Models>(`/models?scope=${scope}`, 60_000)
+  const main = usePoll<Models>(inherit || scope !== "global" ? `/models?scope=${base}` : null, 60_000).data
+  if (error || data?.models.length === 0) return <Input aria-label="Model" value={value} placeholder="Model name" title={error ?? "There is no list of models"} onChange={(e) => onPick(e.target.value)} />
+  const groups = [...new Set(data?.models.map((m) => m.provider))]
   return (
     <NativeSelect className="w-full" aria-label="Model" disabled={!data} value={value} onChange={(e) => onPick(e.target.value)}>
       <O value="">{main ? main.current ? `${main.current} (from Settings)` : "Same as in Settings" : data ? "Choose a model" : value || "Loading…"}</O>
       {value && data && !data.models.some((m) => m.id === value) && <O value={value}>{value}</O>}
-      {data?.models.map((m) => <O key={m.id} value={m.id}>{m.id}{price(m)}</O>)}
+      {groups.length === 1 ? data?.models.map(One) : groups.map((g) => <NativeSelectOptGroup key={g} label={g}>{data?.models.filter((m) => m.provider === g).map(One)}</NativeSelectOptGroup>)}
     </NativeSelect>
   )
 }

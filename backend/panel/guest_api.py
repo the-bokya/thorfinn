@@ -5,7 +5,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 import httpx
-from . import actions, config, db, gateway, mail, stats, users, vms
+from . import actions, config, db, gateway, mail, stats, users, vms, providers
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 _rate = defaultdict(deque)
@@ -354,18 +354,12 @@ async def mcp(req: Request):
     return {"jsonrpc": "2.0", "id": m["id"], "result": r}
 
 
-# ---- the shared model, for sandboxes that must not hold its key ----------------------------------------------
+# ---- the shared model: no sandbox holds its key ---------------------------------------------------------------
 
 def _shared(sb):
     u = users.get(sb["user_id"])
-    if not u or u["disabled"] or not u["shared_model"]:
-        raise HTTPException(403, "This user may not use the shared model")
-    m = dict(vms.scope("global")["model"])
-    if sb["role"] == "orchestrator":
-        m.update({k: v for k, v in vms.scope("orchestrator")["model"].items() if v})
-    if not (m.get("api_key") and m.get("base_url")):
-        raise HTTPException(503, "No model is set up")
-    return m["base_url"].rstrip("/"), {"Authorization": "Bearer " + m["api_key"]}
+    if not u or u["disabled"] or not (u["shared_model"] or u["role"] == "admin"):
+        raise HTTPException(403, "This user may not use the shared models")
 
 
 @app.get("/model/v1/models")
@@ -377,13 +371,17 @@ def relay_models(req: Request):
 @app.post("/model/v1/chat/completions")
 async def relay(req: Request):
     """Passes one model call on, with the key that the sandbox never sees. Nothing but the JSON body and the answer goes through."""
-    url, head = _shared(caller(req))
+    sb = caller(req)
+    _shared(sb)
     b = await body(req, 24_000_000)
-    if not isinstance(b, dict):
+    if not isinstance(b, dict) or not isinstance(b.get("model", ""), str):
         raise HTTPException(400, "Expected JSON")
+    m = providers.shared(b.get("model"), sb["role"] == "orchestrator")
+    if not m:
+        raise HTTPException(503, "No model is set up")
     c = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=15))
     try:
-        r = await c.send(c.build_request("POST", url + "/chat/completions", headers=head, json=b), stream=True)
+        r = await c.send(c.build_request("POST", m["base_url"] + "/chat/completions", headers=providers.head(m), json={**b, "model": m["name"]}), stream=True)
     except httpx.HTTPError as e:
         await c.aclose()
         raise HTTPException(502, f"The model provider cannot be reached ({type(e).__name__})") from None

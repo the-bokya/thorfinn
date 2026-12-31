@@ -93,7 +93,7 @@ export function useConfirm() {
 }
 /** What to do when there is no model to talk to. Only an admin can set the shared one. */
 export function NoModel({ id }: { id?: string }) {
-  return useAdmin() ? <Notice><a className="underline" href="#/settings">Add a model API key</a> first.</Notice> : <Notice>You have no shared model. {id ? <><a className="underline" href={`#/sandbox/${id}/prompt`}>Add a key of your own</a>, or ask</> : "Ask"} an admin.</Notice>
+  return useAdmin() ? <Notice><a className="underline" href="#/settings">Add a provider and choose a model</a> first.</Notice> : <Notice>You have no shared model. {id ? <><a className="underline" href={`#/sandbox/${id}/prompt`}>Add a key of your own</a>, or ask</> : "Ask"} an admin.</Notice>
 }
 export const Notice = ({ children }: { children: ReactNode }) => <p className="rounded-md bg-muted px-2.5 py-1.5 text-xs">{children}</p>
 export const Problem = ({ children }: { children: ReactNode }) => <p role="alert" className="rounded-md bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">{children}</p>

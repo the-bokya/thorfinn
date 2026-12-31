@@ -5,7 +5,7 @@ import e2e
 from concurrent.futures import ThreadPoolExecutor
 from panel import db, fc, vms
 check, run, call = e2e.check, e2e.run, e2e.call
-_, _, r = call("POST", "/api/login", {"name": "admin", "password": e2e.PW}, ok=False); e2e.cookie = r.getheader("Set-Cookie").split(";")[0]
+_, _, r = call("POST", "/api/login", {"name": e2e.NAME, "password": e2e.PW}, ok=False); e2e.cookie = r.getheader("Set-Cookie").split(";")[0]
 def oc(i, m, u, b=None): s = vms.get(i); return fc.opencode(i, s["oc_password"], m, u, b, timeout=20)
 def until(f, t=60):
     end = time.time() + t

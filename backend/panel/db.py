@@ -1,5 +1,5 @@
 import contextvars, json, os, sqlite3, threading, time
-from . import config
+from . import config, seal
 
 SCHEMA = """
 create table if not exists sandboxes(
@@ -39,6 +39,7 @@ create table if not exists users(id integer primary key autoincrement, name text
   ssh_keys text not null default '[]', epoch text not null, created_at real, seen_at real);
 create table if not exists logins(id text primary key, user_id integer not null, created_at real not null, seen_at real not null, expires_at real not null, agent text not null default '');
 """
+SEALED = {"classifier", "telegram", "front_key", "providers"}      # settings that hold a key or token
 _local = threading.local()
 me = contextvars.ContextVar("me", default=None)     # who made the web request that is being answered
 
@@ -50,6 +51,7 @@ def conn():
         c.row_factory = sqlite3.Row
         c.execute("pragma journal_mode=wal")
         c.execute("pragma synchronous=normal")
+        c.execute("pragma secure_delete=on")      # nothing of a replaced secret stays in the file
     return c
 
 
@@ -102,8 +104,8 @@ def event(actor, action, sandbox_id=None, /, **detail):
 
 def setting(key, default=None):
     r = one("select value from settings where key=?", key)
-    return json.loads(r["value"]) if r else default
+    return json.loads(seal.open_(r["value"], "setting " + key) if key in SEALED else r["value"]) if r else default
 
 
 def set_setting(key, value):
-    ex("insert into settings values(?,?) on conflict(key) do update set value=excluded.value", key, json.dumps(value))
+    ex("insert into settings values(?,?) on conflict(key) do update set value=excluded.value", key, seal.close(json.dumps(value), "setting " + key) if key in SEALED else json.dumps(value))
