@@ -10,7 +10,7 @@ from . import config, db, seal
 
 NAME = re.compile(r"[a-z][a-z0-9._-]{1,31}")
 RESERVED = {"user", "agent", "panel", "orchestrator", "classifier", "alerts", "auto-approve", "claude", "system", "root", "you", "deleted"}
-OWN = ("auto_approve", "classifier", "telegram", "default_policy", "orchestrator_max", "laya_last")      # settings that each user has
+OWN = ("auto_approve", "classifier", "telegram", "default_policy", "orchestrator_max", "laya_last", "github")      # settings that each user has
 LONG, IDLE = 7 * 86400, 2 * 86400       # a sign-in ends after a week, or after two days without use
 COOKIE = "thorfinn"
 SSH_USER, SSH_KEYS = "thorfinn", "/var/lib/thorfinn/.ssh/authorized_keys"
@@ -361,10 +361,11 @@ def write_keys():
         return
     with _lock:
         lines = {f"{ONLY} {k}\n" for u in db.q("select ssh_keys from users where disabled=0") for k in json.loads(u["ssh_keys"])}
-        with open(SSH_KEYS + ".new", "w") as f:
+        new = f"{SSH_KEYS}.{os.getpid()}"        # a script on the server may write them at the same time
+        with open(new, "w") as f:
             f.write("# Written by Thorfinn. Changes made here are lost.\n" + "".join(sorted(lines)))
-        os.chmod(SSH_KEYS + ".new", 0o644)       # sshd reads it as the user; only root can change it
-        os.replace(SSH_KEYS + ".new", SSH_KEYS)
+        os.chmod(new, 0o644)       # sshd reads it as the user; only root can change it
+        os.replace(new, SSH_KEYS)
 
 
 # ---- start ----------------------------------------------------------------------------------------------------

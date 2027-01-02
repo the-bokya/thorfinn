@@ -1,11 +1,11 @@
 """What sandboxes can reach: the knowledge endpoint, and the orchestrator's tools. Identity needs both the network link and the token."""
-import asyncio, hmac, json, os, threading, time
+import asyncio, base64, hmac, json, os, threading, time
 from collections import defaultdict, deque
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 import httpx
-from . import actions, config, db, gateway, mail, stats, vms, providers
+from . import actions, config, db, gateway, github, mail, stats, vms, providers
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 _rate = defaultdict(deque)
@@ -23,9 +23,9 @@ async def body(req, cap=300_000):
         raise HTTPException(400, "Expected JSON")
 
 
-def caller(req):
+def caller(req, tok=None):
     hit = gateway.who(req.client.host)
-    tok = req.headers.get("authorization", "").removeprefix("Bearer ")
+    tok = req.headers.get("authorization", "").removeprefix("Bearer ") if tok is None else tok
     if not hit or not hmac.compare_digest(tok.encode(), hit[0]["token"].encode()):
         raise HTTPException(401, "Unknown sandbox or wrong token")
     sb, now = hit[0], time.monotonic()
@@ -395,6 +395,103 @@ async def relay(req: Request):
             await r.aclose()
             await c.aclose()
     return StreamingResponse(out(), r.status_code, media_type=r.headers.get("content-type", "application/json"), headers={k: r.headers[k] for k in ("retry-after",) if k in r.headers})
+
+
+# ---- GitHub: git in a sandbox fetches through here, and never sees the token ------------------------------------
+
+def _git(sb, owner, repo):
+    """Checks a request and gives the token to use, empty for none."""
+    if not github.OWNER.fullmatch(owner) or not github.REPO.fullmatch(repo):
+        raise HTTPException(404, "No such repository")
+    tok = github.token_for(sb)
+    if not tok:
+        raise HTTPException(403, "The user has no GitHub token in Settings")
+    if not github.allowed(sb):
+        raise HTTPException(403, "The network rules of this sandbox block github.com")
+    return "" if github.refused(tok) else tok
+
+
+def _git_caller(req):
+    try:
+        tok = base64.b64decode(req.headers.get("authorization", "").removeprefix("Basic ")).decode().partition(":")[2]
+    except ValueError:
+        tok = ""
+    if not tok:         # git only sends its credentials when asked
+        raise HTTPException(401, "Sign in with the token of the sandbox", {"WWW-Authenticate": 'Basic realm="sandbox"'})
+    return caller(req, tok)
+
+
+async def _pass(req, method, path, tok, content=None):
+    """One request to github.com. Only the headers that git needs go through, in both directions."""
+    c = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=15), follow_redirects=False)
+    h = {k: req.headers[k] for k in ("accept", "accept-encoding", "content-type", "content-encoding", "git-protocol", "user-agent") if k in req.headers}
+    try:
+        r = await c.send(c.build_request(method, github.WEB + path, headers={**h, **(github.head(tok) if tok else {})}, content=content), stream=True)
+    except httpx.HTTPError as e:
+        await c.aclose()
+        raise HTTPException(502, f"GitHub cannot be reached ({type(e).__name__})") from None
+    except BaseException:       # such as a request that is too large, or a caller that went away
+        await c.aclose()
+        raise
+    return c, r
+
+
+def _git_answer(c, r):
+    async def out():
+        try:
+            async for x in r.aiter_raw():
+                yield x
+        finally:
+            await r.aclose()
+            await c.aclose()
+    h = {k: r.headers[k] for k in ("content-type", "content-encoding", "cache-control", "retry-after") if k in r.headers}
+    return StreamingResponse(out(), r.status_code, headers=h)
+
+
+@app.exception_handler(HTTPException)
+async def refusal(req, e):
+    """Git only shows plain text to its user."""
+    if req.url.path.startswith("/github/"):
+        return Response(str(e.detail) + "\n", e.status_code, e.headers, "text/plain")
+    return JSONResponse({"detail": e.detail}, e.status_code, e.headers)
+
+
+@app.get("/github/{owner}/{repo}/info/refs")
+async def git_refs(owner: str, repo: str, req: Request, service: str = ""):
+    sb = _git_caller(req)
+    if service != "git-upload-pack":
+        raise HTTPException(403, "Read-only: this is for clone and fetch")
+    tok = await run_in_threadpool(_git, sb, owner, repo)
+    path = f"/{owner}/{repo}/info/refs?service=git-upload-pack"
+    c, r = await _pass(req, "GET", path, tok)
+    if to := github.moved(owner, repo, r.headers.get("location", "")):      # git does not follow this itself once it has signed in
+        await r.aclose()
+        await c.aclose()
+        path = f"{to}/info/refs?service=git-upload-pack"
+        c, r = await _pass(req, "GET", path, tok)
+    if r.status_code == 401 and tok:        # expired or withdrawn. Public repos still work without it
+        await r.aclose()
+        await c.aclose()
+        github.refuse(tok)
+        c, r = await _pass(req, "GET", path, "")
+    if r.status_code in (401, 404):         # not as 401: git would ask for a password
+        gone = r.status_code == 401
+        await r.aclose()
+        await c.aclose()
+        raise HTTPException(403 if gone else 404, "GitHub does not accept the token in Settings. It may have expired" if gone else "GitHub has no such repository, or the token in Settings does not include it")
+    return _git_answer(c, r)
+
+
+@app.post("/github/{owner}/{repo}/git-upload-pack")
+async def git_fetch(owner: str, repo: str, req: Request):
+    tok = await run_in_threadpool(_git, _git_caller(req), owner, repo)
+
+    async def sent(cap=64_000_000):
+        async for x in req.stream():
+            if (cap := cap - len(x)) < 0:
+                raise HTTPException(413, "Too large")
+            yield x
+    return _git_answer(*await _pass(req, "POST", f"{github.place(owner, repo)}/git-upload-pack", tok, sent()))
 
 
 @app.get("/mcp")

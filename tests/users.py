@@ -221,6 +221,17 @@ def main(admin):
     except OSError: cut = False
     check("signing out everywhere else ends the other sign-in, its terminal and its chat address", a("GET", "/state")[0] == 401 and cut and frame(host) == 403, (a("GET", "/state")[0], cut, frame(host))); check("and keeps this one", second("GET", "/state")[0] == 200)
     host = second.get(f"/opencode/{A}")["host"]; second.do("POST", "/logout"); check("after the last sign-out the chat address is dead", frame(host) == 403); check("a cookie does not work after sign-out", second("GET", "/state")[0] == 401)
+    # GitHub.
+    tok = "github_pat_" + "x" * 60; ann = Who("e2e-ann", pa)
+    check("only a fine-grained token that GitHub accepts is saved", ann.no("PUT", "/github", {"token": "ghp_" + "x" * 36}) and ann.no("PUT", "/github", {"token": tok}) and not ann.get("/github")["set"])
+    db.set_setting(f"github:{ia}", {"token": tok, "login": "e2e", "expires": "2030-01-01"}); mine = ann.get("/github")
+    check("it is never shown, and is each user's own", mine["login"] == "e2e" and tok not in json.dumps(mine) and not Who("e2e-bob", pb).get("/github")["set"] and not admin.get("/github")["set"])
+    check("it is encrypted in the database", tok not in db.one("select value from settings where key=?", f"github:{ia}")["value"])
+    sb = db.one("select * from sandboxes where user_id=? and role='sandbox'", ia)
+    orch = vms.environment({**sb, "role": "orchestrator"}); check("an orchestrator learns it too", "read-only GitHub token" in orch and tok not in orch and "GitHub token" not in vms.environment({**sb, "role": "orchestrator", "user_id": ib}))
+    full = vms.metadata({**sb, "role": "orchestrator"}); check("nothing an orchestrator is given holds the token", tok not in json.dumps(full) and not full["github"] and "read-only GitHub token" in full["prompt"])
+    if check("a sandbox learns that there is one, not what it is", sb and (m := vms.metadata(sb))["github"] and "private GitHub repos" in m["prompt"] and tok not in json.dumps(m), bool(sb)) or True: ann.do("PUT", "/github", {"token": ""}); check("and it can be removed", not ann.get("/github")["set"] and not db.one("select 1 from settings where key=?", f"github:{ia}"))
+
     a = Who("e2e-ann", pa); admin.do("PATCH", f"/users/{ia}", {"disabled": True}); check("turned off: signed out at once, and no way back", a("GET", "/state")[0] == 401 and Who("e2e-ann", pa).status == 401); check("without the shared model", vms.metadata(vms.get(A))["model"].get("api_key") is None and fc.guest(A, "exec", cmd=f"{call}/models", user="agent", timeout=60)["output"].strip().endswith(("403", "401"))); admin.do("PATCH", f"/users/{ia}", {"disabled": False})
     new = admin.do("POST", f"/users/{ia}/reset")["password"]; check("a reset password replaces the old one", Who("e2e-ann", pa).status == 401 and Who("e2e-ann", new).status == 200)
 

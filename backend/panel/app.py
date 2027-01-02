@@ -7,7 +7,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.requests import HTTPConnection
 from typing import Literal
-from . import actions, alerts, classifier, config, db, fc, front, guest_api, live, mail, net, providers, seal, stats, users, vms
+from . import actions, alerts, classifier, config, db, fc, front, github, guest_api, live, mail, net, providers, seal, stats, users, vms
 from .policy import Policy
 
 PORT = 8700
@@ -82,7 +82,7 @@ MINE = {"edit", "operate", "delete", "fork", "snapshots", "snap", "restore", "ex
         "get_alerts", "put_alerts", "test_alerts", "alert_now"}
 ANY = {"me", "logout", "my_password", "my_logins", "sign_out_others", "state", "create", "unsnap", "events", "scope", "put_scope", "models", "pick_model", "network", "put_policy", "orch", "stop_all", "put_auto", "approve",
        "knowledge", "filters", "tag", "boxes", "add_box", "del_box", "move", "forget", "live_view", "chains", "chain", "generate", "views", "save_view", "del_view", "list_providers", "add_provider", "change_provider", "remove_provider",
-       "telegram", "put_telegram", "telegram_chats", "settings", "put_settings", "put_classifier", "try_classifier", "laya_state", "laya_learn", "look_back"}
+       "telegram", "put_telegram", "telegram_chats", "get_github", "put_github", "settings", "put_settings", "put_classifier", "try_classifier", "laya_state", "laya_learn", "look_back"}
 FIRST = {"me", "logout", "my_password"}      # all that works until a first password is changed
 SELF = {"my_password", "my_logins", "sign_out_others", "look_as"}      # not while somebody looks at the panel as another user
 
@@ -828,6 +828,23 @@ def put_telegram(b: Bot):
 @app.get("/api/telegram/chats")
 def telegram_chats():
     return alerts.chats(db.uid())
+
+
+class Github(BaseModel):
+    token: str = Field(max_length=300)
+
+
+@app.get("/api/github")
+def get_github():
+    return github.view(db.uid())
+
+
+@app.put("/api/github")
+def put_github(b: Github):
+    github.save(db.uid(), b.token.strip())
+    db.event("user", "changed GitHub token" if b.token.strip() else "removed GitHub token")
+    vms.push_metadata(uid=db.uid())
+    return github.view(db.uid())
 
 
 class Alerts(BaseModel):

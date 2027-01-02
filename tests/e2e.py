@@ -3,7 +3,7 @@ import http.client, json, os, sys, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, "/opt/sandbox-panel/backend")
 from panel.config import MAIN_IP as MAIN
-from admin import NAME, PW
+from admin import ID, NAME, PW
 cookie, results, made = "", [], []
 OUT = threading.Lock()
 
@@ -201,9 +201,27 @@ def t_meta():
     check("opencode server running", o == "active", o if o == "active" else run(a, "journalctl -u opencode -n 5 --no-pager -o cat", True)[1])
 
 
+def t_github():
+    """Against the real GitHub, with a token that it refuses: then public repos come without it. tests/github.py has the rest."""
+    from panel import db, vms
+    tok = "github_pat_" + "e2e0" * 15; clone = "cd ~/work && rm -rf r && GIT_TERMINAL_PROMPT=0 timeout 60 git clone -q --depth 1 https://github.com/%s r 2>&1"
+    code = "curl -s -m20 -o /dev/null -w '%{http_code}' -u x:$(cat /run/sandbox/token) 'http://10.0.0.1:8800/github/octocat/Hello-World/info/refs?service=git-upload-pack'"
+    a = new("github"); check("no token: git goes to GitHub itself", run(a, "test -e /run/sandbox/gitconfig")[0] and run(a, clone % "octocat/Hello-World")[0] == 0 and run(a, code)[1] == "403")
+    db.set_setting(f"github:{ID}", {"token": tok, "login": "e2e", "expires": ""}); vms.push_metadata(uid=ID); time.sleep(4)
+    check("git is set up while it runs", "10.0.0.1:8800/github" in run(a, "git config --get-regexp insteadof")[1])
+    r = run(a, clone % "octocat/Hello-World" + " && ls r"); check("clone through the panel", r[0] == 0 and "README" in r[1], r[1] if r[0] else ""); check("it really went that way", run(a, code)[1] == "200")
+    r = run(a, clone % "octocat/no-such-repo-e2e"); check("a refusal says why", r[0] and "may have expired" in r[1], r[1]); check("seen in Settings too", call("GET", "/api/github")["refused"])
+    r = run(a, "cd ~/work/ && rm -rf r && git clone -q https://github.com/octocat/Hello-World r && cd r && git remote get-url --push origin"); check("a push goes to GitHub itself", r[1].endswith("https://github.com/octocat/Hello-World"), r[1])
+    check("the token is nowhere in the sandbox", run(a, f"grep -rlsI {tok[:20]} /run /etc /home /tmp | grep -v '^/proc'", True)[1] == "" and tok not in run(a, "kb meta ''; cat /run/sandbox/metadata.json")[1])
+    f = call("POST", f"/api/fork/{a}", {})[0]["id"]; made.append(f); r = run(f, clone % "octocat/Hello-World"); check("a fork uses its own identity", r[0] == 0, r[1])
+    call("PUT", f"/api/network/policy/{a}", {"default": "allow", "rules": [{"action": "deny", "type": "domain", "value": "github.com"}]}); time.sleep(1.5)
+    r = run(a, clone % "octocat/Hello-World"); check("network rules hold", r[0] and "network rules" in r[1], r[1])
+    call("PUT", "/api/github", {"token": ""}); time.sleep(4); check("removed: the sandbox is as before", run(f, "git config --get-regexp insteadof")[1] == "" and run(f, clone % "octocat/Hello-World")[0] == 0 and run(f, code)[1] == "403")
+
+
 if __name__ == "__main__":
     st, _, r = call("POST", "/api/login", {"name": NAME, "password": PW}, ok=False); cookie = r.getheader("Set-Cookie").split(";")[0]
-    only = sys.argv[1:]; groups = [g for g in (t_auth, t_life, t_full, t_net, t_meta, t_know, t_files, t_orch) if not only or g.__name__[2:] in only]
+    only = sys.argv[1:]; groups = [g for g in (t_auth, t_life, t_full, t_net, t_meta, t_know, t_files, t_orch, t_github) if not only or g.__name__[2:] in only]
     def go(g):
         try: g()
         except Exception as e: check(g.__name__ + " crashed", False, traceback.format_exc(limit=3)[-900:])

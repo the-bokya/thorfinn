@@ -39,7 +39,7 @@ create table if not exists users(id integer primary key autoincrement, name text
   ssh_keys text not null default '[]', epoch text not null, created_at real, seen_at real);
 create table if not exists logins(id text primary key, user_id integer not null, created_at real not null, seen_at real not null, expires_at real not null, agent text not null default '');
 """
-SEALED = {"classifier", "telegram", "front_key", "providers"}      # settings that hold a key or token. Those of one user are called name:user
+SEALED = {"classifier", "telegram", "front_key", "providers", "github"}      # settings that hold a key or token. Those of one user are called name:user
 sealed = lambda key: key.partition(":")[0] in SEALED
 _local = threading.local()
 me = contextvars.ContextVar("me", default=None)     # who made the web request that is being answered

@@ -18,6 +18,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { drag, useDrop } from "@/lib/dnd"
 import { PublicIps, useNet } from "@/components/ips"
 import { Alerts, TelegramBot } from "@/components/alerts"
+import { GithubToken } from "@/components/github"
 import { MainOp, MoreMenu } from "@/components/sandbox-actions"
 import { useAdmin } from "@/lib/me"
 import { cn } from "@/lib/utils"
@@ -172,6 +173,7 @@ export function Settings({ state }: { state: State }) {
         <Group title="Models, prompt and keys"><ScopeEditor scope="global" /></Group>
         <Group title="Approvals">{data ? <Classifier value={data.classifier} all={data.classifier_actions} /> : !error && <Loading />}<Row label="Auto-approve" info="For all your sandboxes. All of it is listed in Activity."><AutoApprove bare state={state} /></Row></Group>
         <Group title="Telegram"><TelegramBot /></Group>
+        <Group title="GitHub"><GithubToken /></Group>
         <Group title="Limits"><Row label="Sandboxes in total" info="Your orchestrators cannot add one beyond this. You can."><div className="flex items-center gap-1.5"><Input aria-label="Sandboxes in total" type="number" min={0} max={200} className="w-20" value={max.v ?? ""} onChange={(e) => max.set(e.target.value)} /><SaveBar dirty={max.dirty && !!max.v} save={() => act("Save limit", () => api("PUT", "/settings", { orchestrator_max: +max.v! }))} undo={max.undo} /></div></Row></Group>
         {state.templates.length > 0 && <Group title="Templates"><div className="divide-y rounded-lg border text-xs">{state.templates.map((t) => <div key={t.id} className="flex h-8 items-center gap-2 pr-1 pl-2.5"><span className="flex-1 truncate">{t.name}</span><span className="text-muted-foreground">{t.disk_gib} GB</span><IconButton icon={Delete02Icon} label={`Delete ${t.name}`} onClick={() => ask({ title: `Delete the template “${t.name}”?`, text: "Sandboxes made from it stay.", label: "Delete", go: () => act("Delete template", () => api("DELETE", `/snapshots/${t.id}`)) })} /></div>)}</div></Group>}
       </div>{confirm}

@@ -80,6 +80,32 @@ def opencode_config(d):
     return cfg
 
 
+# Fetches from GitHub go through the panel, which adds the user's token. Pushes do not: they go to GitHub as always.
+GIT = """# Written by the panel
+[url "{url}/github/"]
+	insteadOf = https://github.com/
+	insteadOf = git@github.com:
+	insteadOf = ssh://git@github.com/
+[url "https://github.com/"]
+	pushInsteadOf = https://github.com/
+[url "git@github.com:"]
+	pushInsteadOf = git@github.com:
+[url "ssh://git@github.com/"]
+	pushInsteadOf = ssh://git@github.com/
+[credential "{url}"]
+	helper = "!f() { test \\"$1\\" = get && echo username=sandbox && echo password=$(cat /run/sandbox/token); }; f"
+"""
+
+
+def git_config(d):
+    path = f"{RUN}/gitconfig"
+    if d.get("github"):
+        write(path, GIT.replace("{url}", d["endpoint"]["url"]))
+        sh("git", "config", "--system", "--replace-all", "include.path", path, f"^{path}$")
+    elif os.path.exists(path):
+        os.unlink(path)     # git ignores an include that is not there
+
+
 def restart_opencode(digest):
     def go():
         # Let a running turn finish before the restart, for up to ten minutes.
@@ -126,6 +152,7 @@ def apply(force=False):
             sh("ip", "-6", "addr", "del", "fd5c::2/64", "dev", "eth0")
             sh("ip", "-6", "route", "del", "default", "dev", "eth0")
         write(f"{RUN}/token", d["endpoint"]["token"], 0o640, USER)
+        git_config(d)
         write(f"{RUN}/model-key", (d.get("model") or {}).get("api_key", ""), 0o640, USER)
         write(f"{RUN}/env", "".join(f"export {k}={shquote(v)}\n" for k, v in d.get("env", {}).items()), 0o640, USER)
         write(f"{RUN}/opencode-env", f"OPENCODE_PASSWORD={d['opencode']['password']}\n", 0o600)

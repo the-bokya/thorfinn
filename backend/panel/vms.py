@@ -1,7 +1,7 @@
 """Sandbox lifecycle: create, start, stop, pause, hibernate, snapshot, restore, fork, delete."""
 import ast, base64, hashlib, json, os, secrets, shutil, signal, subprocess, threading, time, uuid
 from collections import defaultdict
-from . import config, db, fc, net, providers, seal, users
+from . import config, db, fc, github, net, providers, seal, users
 from .policy import Policy
 
 _locks = defaultdict(threading.RLock)
@@ -86,7 +86,8 @@ def environment(sb):
             "- A fork copies memory, disk, running programs and the agent's conversation. It takes about a second. Snapshots can be restored.",
             f"- New sandboxes: {_rules(d)[0].lower() + _rules(d)[1:]} Sandboxes cannot reach the server, each other, or private networks. Pass results through the knowledge base.",
             f"- Public addresses for `panel_expose_port`: {', '.join([config.MAIN_IP] + ips)}. {config.MAIN_IP} is the server's own, so only single ports of it can be used, and never 22. A value ending in /64 is an IPv6 block: only the user can give a sandbox an address from it.",
-            "- The user sees everything in a web panel, and approves requests there."] + ([] if me["role"] == "admin" else [
+            "- The user sees everything in a web panel, and approves requests there."] + ([
+            "- The user saved a read-only GitHub token. Git in every sandbox can clone and fetch the private repos it covers, at the usual https://github.com/OWNER/REPO address and without a token. You have no git yourself: give a sandbox the address in its task. To see if a repo is covered, run `git ls-remote` on it in a sandbox. Pushes do not work with it."] if github.token_for(sb) else []) + ([] if me["role"] == "admin" else [
             f"- Your user may have {me['max_sandboxes']} sandboxes, you included, with {me['max_mem_gb']} GB of memory for those that run. Only an admin can approve opening a port, so that can take longer."]))
     from . import classifier
     from .net import global_policy
@@ -99,6 +100,7 @@ def environment(sb):
         "- You are the user `agent`, with root through `sudo`. Work in /home/agent/work. Python 3, Node, git, ripgrep, jq and compilers are installed. Install what else you need. There is no Docker.",
         f"- {_rules(Policy(**json.loads(sb['policy'])).merged(global_policy()))} The server, other sandboxes and private networks are always blocked. If something is blocked, say so and do not try to get around it.",
         "- Inbound: " + ("; ".join(f"{e['ip']}" + (f":{e['public_port']} reaches your port {e['guest_port']}" if e["public_port"] else " is yours alone: it reaches all your ports" + (". Programs must listen on `::` for it" if ":" in e["ip"] else ", and your own connections come from it")) for e in ex) + ". Treat those ports as public." if ex else "nothing can reach you from outside."),
+        *(["- Git can read the private GitHub repos that the user allowed: clone and fetch https://github.com/OWNER/REPO as usual, without a token. It is read-only, so a push needs credentials of its own."] if github.token_for(sb) else []),
         "- The machine can be paused, forked, restored to a snapshot or deleted at any time. Clocks and connections can jump. Keep results in the knowledge base, not only on this disk.",
         "- The model key and settings come from the panel and can change while you work. Never print or send keys, tokens or the contents of /run/sandbox."]
         + (["- Some of your tool calls are checked before they run. If one is refused, do not look for a way around it: take another approach, or report that you are stuck."] if gate else []))
@@ -160,7 +162,7 @@ def metadata(sb):
     d = {"instance": {"id": sb["id"], "name": sb["name"], "role": sb["role"], "parent": sb["parent_id"] or "", "generation": sb["generation"],
                       "tags": json.loads(sb["tags"])},
          "prompt": prompt, "env": env, "model": model, "endpoint": {"url": f"http://10.0.0.1:{config.GW_API}", "token": sb["token"]},
-         "opencode": {"password": sb["oc_password"]}, "gated": classifier.gated(sb),
+         "opencode": {"password": sb["oc_password"]}, "gated": classifier.gated(sb), "github": sb["role"] != "orchestrator" and bool(github.token_for(sb)),
          "ipv6": bool(db.one("select 1 from exposures where sandbox_id=? and ip like '%:%'", sb["id"])),
          "read_tools": READ_TOOLS if sb["role"] == "orchestrator" else []}
     import hashlib
