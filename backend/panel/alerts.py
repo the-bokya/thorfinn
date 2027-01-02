@@ -4,13 +4,14 @@ The session may only read (see the "alerts" agent in guest/sandbox-agent.py) and
 The bot token stays here: no sandbox gets it, and an orchestrator cannot choose who is written to."""
 import re, threading, time
 import httpx
-from . import actions, db, vms
+from . import actions, db, mail, vms
 
 API = "https://api.telegram.org"
 RENEW = 40          # reports in one session before a new one starts, so that it does not grow for ever
 WAIT = 300          # seconds a report may take
 NOTHING = "NOTHING"
 _busy = set()
+_took = {}          # sandbox -> seconds its last report took to write, to start the next one that much earlier
 _lock = threading.Lock()
 
 ASK = """Write the next alert for the user, who reads it on a phone in Telegram.
@@ -31,12 +32,12 @@ def token(uid):
     return (db.setting(f"telegram:{uid}") or {}).get("token", "")
 
 
-def call(method, tok, **body):
+def call(method, tok, patience=20, **body):
     """Errors never name the address, because it has the token in it."""
     if not tok:
         raise vms.Problem("Add a Telegram bot in Settings first")
     try:
-        r = httpx.post(f"{API}/bot{tok}/{method}", json=body, timeout=20)
+        r = httpx.post(f"{API}/bot{tok}/{method}", json=body, timeout=patience)
         d = r.json()
     except Exception as e:
         raise vms.Problem(f"Could not reach Telegram ({type(e).__name__})") from None
@@ -47,12 +48,17 @@ def call(method, tok, **body):
 
 
 def set_bot(uid, tok):
+    from . import chat
     if not tok:
         db.set_setting(f"telegram:{uid}", {})
+        chat.unlink(uid)
         return None
     if not re.fullmatch(r"\d{5,20}:[\w-]{30,80}", tok):
         raise vms.Problem("That does not look like a bot token. BotFather gives one like 123456789:ABC…")
     me = call("getMe", tok)
+    if tok.split(":")[0] != token(uid).split(":")[0]:       # another bot: whoever was linked has not written to this one
+        chat.unlink(uid)
+        db.ex("delete from settings where key=?", f"chat_rooms:{uid}")
     db.set_setting(f"telegram:{uid}", {"token": tok, "name": me.get("username", "")})
     return me.get("username")
 
@@ -63,13 +69,10 @@ def bot(uid):
 
 
 def chats(uid):
-    """Chats the bot has heard from lately. Telegram has no list, so somebody must write to the bot or add it first."""
-    out = {}
-    for u in call("getUpdates", token(uid), limit=100, allowed_updates=["message", "channel_post", "my_chat_member"]):
-        c = next((u[k]["chat"] for k in ("message", "channel_post", "my_chat_member") if k in u), None)
-        if c:
-            out[c["id"]] = {"id": str(c["id"]), "type": c["type"], "name": c.get("title") or " ".join(filter(None, (c.get("first_name"), c.get("last_name")))) or c.get("username") or str(c["id"])}
-    return list(out.values())
+    """Chats the bot has heard from. Telegram has no list, so somebody must write to the bot or add it first. chat.py notes them as they come in."""
+    if not token(uid):
+        raise vms.Problem("Add a Telegram bot in Settings first")
+    return list((db.setting(f"chat_rooms:{uid}") or {}).values())[::-1]
 
 
 def send(uid, chat, text):
@@ -81,7 +84,9 @@ def send(uid, chat, text):
 def get(sid):
     a = db.one("select * from alerts where sandbox_id=?", sid)
     return {"on": bool(a["on_"]), "chat": a["chat"], "chat_name": a["chat_name"], "every": a["every"], "about": a["about"], "quiet": bool(a["quiet"]), "last_at": a["last_at"], "last_text": a["last_text"],
-            "error": a["error"], "next_at": a["next_at"], "busy": sid in _busy} if a else {"on": False, "chat": "", "chat_name": "", "every": 30, "about": "", "quiet": True, "last_at": None, "last_text": "", "error": None, "next_at": None, "busy": False}
+            "error": a["error"], "next_at": a["next_at"], "busy": sid in _busy} if a else {
+            "on": False, "chat": "", "chat_name": "", "every": 30, "about": "", "quiet": True, **(db.setting(f"alert_choice:{vms.get(sid)['user_id']}") or {}),      # a new orchestrator starts with what the user chose last
+            "last_at": None, "last_text": "", "error": None, "next_at": None, "busy": False}
 
 
 def put(sid, on, chat, chat_name, every, about, quiet):
@@ -96,6 +101,8 @@ def put(sid, on, chat, chat_name, every, about, quiet):
     db.ex("""insert into alerts(sandbox_id,on_,chat,chat_name,every,about,quiet,next_at,sent) values(?,?,?,?,?,?,?,?,0) on conflict(sandbox_id) do update set
              on_=excluded.on_, chat=excluded.chat, chat_name=excluded.chat_name, every=excluded.every, about=excluded.about, quiet=excluded.quiet, next_at=excluded.next_at, error=null""",
           sid, int(on), chat, chat_name.strip()[:80], every, about.strip(), int(quiet), time.time() + every * 60)
+    if chat:
+        db.set_setting(f"alert_choice:{s['user_id']}", {"chat": chat, "chat_name": chat_name.strip()[:80], "every": every, "about": about.strip(), "quiet": quiet})
     db.event("user", "changed alerts", sid, on=on, every=every)
 
 
@@ -163,8 +170,8 @@ def _finish(oc, sid, ses, mark):
     raise vms.Problem("The alert took longer than 5 minutes")
 
 
-def run(sid):
-    """One alert, from writing to sending."""
+def run(sid, due=None):
+    """One alert, from writing to sending. With `due` it is written early and waits for that time."""
     with _lock:
         if sid in _busy:
             return
@@ -175,7 +182,14 @@ def run(sid):
         uid = s["user_id"]
         if s["status"] != "running":
             raise vms.Problem("The orchestrator is not running")
+        t = time.time()
         text = write(sid)
+        _took[sid] = time.time() - t
+        while due and (left := due - time.time()) > 0:
+            time.sleep(min(left, 1))
+            a = db.one("select on_ from alerts where sandbox_id=?", sid)
+            if not a or not a["on_"]:
+                return          # turned off meanwhile
         a = db.one("select * from alerts where sandbox_id=?", sid)
         if a and text.strip(" .\n").upper() != NOTHING:
             send(uid, a["chat"], f"{s['name']}\n\n{text}")
@@ -190,7 +204,24 @@ def run(sid):
         print("alerts", type(e).__name__, str(e)[:200].replace(token(uid) or "\0", "…"), flush=True)
     finally:
         db.ex("update alerts set error=?, pending=null where sandbox_id=?", err, sid)
+        if err and uid:
+            db.event("alerts", "alert failed", sid, error=err)
         _busy.discard(sid)
+
+
+def lead(a):
+    """How long before it is due to start writing."""
+    return min(_took.get(a["sandbox_id"], 30) * 1.3 + 5, WAIT, a["every"] * 60 * .8)
+
+
+def loop():
+    """Apart from the panel's other work, which could hold it up."""
+    while True:
+        try:
+            tick()
+        except Exception as e:
+            print("background alerts", type(e).__name__, flush=True)
+        time.sleep(1)
 
 
 def tick():
@@ -198,10 +229,14 @@ def tick():
     for a in db.q("select a.sandbox_id from alerts a join sandboxes s on s.id=a.sandbox_id where a.pending is not null and s.status='running'"):
         if a["sandbox_id"] not in _busy:        # left over from before a restart
             threading.Thread(target=run, args=(a["sandbox_id"],), daemon=True).start()
-    for a in db.q("select a.* from alerts a join sandboxes s on s.id=a.sandbox_id where a.on_=1 and a.next_at<=?", now):
-        db.ex("update alerts set next_at=? where sandbox_id=?", now + a["every"] * 60, a["sandbox_id"])
-        if a["sandbox_id"] not in _busy:
-            threading.Thread(target=run, args=(a["sandbox_id"],), daemon=True).start()
+    for a in db.q("select a.* from alerts a join sandboxes s on s.id=a.sandbox_id where a.on_=1"):
+        if now < a["next_at"] - lead(a):
+            continue
+        if a["sandbox_id"] in _busy:        # the last one is still being written. This one follows it
+            continue
+        step = a["every"] * 60
+        db.ex("update alerts set next_at=? where sandbox_id=?", a["next_at"] + step * (1 + max(0, int((now - a["next_at"]) // step))), a["sandbox_id"])      # counted from when it was due, so delays do not add up
+        threading.Thread(target=run, args=(a["sandbox_id"], a["next_at"]), daemon=True).start()
 
 
 def stop_all(uid):
@@ -213,3 +248,18 @@ def stop_all(uid):
                 actions._oc(vms.get(a["sandbox_id"]), "POST", f"/api/session/{a['session_id']}/interrupt", {})
         except Exception:
             pass
+
+
+def halt(uid):
+    """Stop all agents of a user at once, orchestrators first."""
+    n, failed = 0, []
+    mail.clear(uid)
+    for s in db.q("select * from sandboxes where status='running' and user_id=? order by role='orchestrator' desc", uid):
+        try:
+            n += bool(mail.active(s))
+            actions.interrupt(s["id"])
+        except Exception:
+            failed.append(s["name"])
+    mail.clear(uid)
+    stop_all(uid)
+    return {"stopped": n, "failed": failed}

@@ -452,6 +452,7 @@ def prompt_agent(sid, text, actor="user", new_session=False, delivery="queue", b
         db.update("sandboxes", "id", sid, task=text[:500], task_state="working", task_by=by)
     if s["role"] != "orchestrator":
         db.event(actor, "command" if m else "task", sid, text=text[:300])
+    return ses
 
 
 def messages(sid, limit=100):

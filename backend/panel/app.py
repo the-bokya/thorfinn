@@ -7,7 +7,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.requests import HTTPConnection
 from typing import Literal
-from . import actions, alerts, classifier, config, db, fc, front, github, guest_api, live, mail, net, providers, seal, stats, users, vms
+from . import actions, alerts, chat, classifier, config, db, fc, front, github, guest_api, live, mail, net, providers, seal, stats, users, vms
 from .policy import Policy
 
 PORT = 8700
@@ -46,7 +46,7 @@ def addresses():
 def background():
     k = 0
     while True:
-        for fn in (vms.reconcile, vms.expire, alerts.tick, addresses):
+        for fn in (vms.reconcile, vms.expire, addresses):
             try:
                 fn()
             except Exception as e:
@@ -64,6 +64,8 @@ async def life(_):
     threading.Thread(target=catch_up, daemon=True).start()
     threading.Thread(target=guests, daemon=True).start()
     threading.Thread(target=mail.loop, daemon=True).start()
+    threading.Thread(target=alerts.loop, daemon=True).start()
+    threading.Thread(target=chat.loop, daemon=True).start()
     stats.start()
     g = uvicorn.Server(uvicorn.Config(guest_api.app, host=config.GW, port=config.GW_API, log_level="warning", access_log=False, proxy_headers=False))
     g.install_signal_handlers = lambda: None
@@ -82,9 +84,9 @@ MINE = {"edit", "operate", "delete", "fork", "snapshots", "snap", "restore", "ex
         "get_alerts", "put_alerts", "test_alerts", "alert_now"}
 ANY = {"me", "logout", "my_password", "my_logins", "sign_out_others", "state", "create", "unsnap", "events", "scope", "put_scope", "models", "pick_model", "network", "put_policy", "orch", "stop_all", "put_auto", "approve",
        "knowledge", "filters", "tag", "boxes", "add_box", "del_box", "move", "forget", "live_view", "chains", "chain", "generate", "views", "save_view", "del_view", "list_providers", "add_provider", "change_provider", "remove_provider",
-       "telegram", "put_telegram", "telegram_chats", "get_github", "put_github", "settings", "put_settings", "put_classifier", "try_classifier", "laya_state", "laya_learn", "look_back"}
+       "telegram", "put_telegram", "telegram_chats", "telegram_link", "telegram_unlink", "get_github", "put_github", "settings", "put_settings", "put_classifier", "try_classifier", "laya_state", "laya_learn", "look_back"}
 FIRST = {"me", "logout", "my_password"}      # all that works until a first password is changed
-SELF = {"my_password", "my_logins", "sign_out_others", "look_as"}      # not while somebody looks at the panel as another user
+SELF = {"my_password", "my_logins", "sign_out_others", "look_as", "telegram_link"}      # not while somebody looks at the panel as another user
 
 
 async def gate(c: HTTPConnection):
@@ -796,17 +798,7 @@ def orch(b: NewOrchestrator | None = None):
 @app.post("/api/stop-all")
 def stop_all():
     """Stop all of your agents at once, orchestrators first."""
-    n, failed, uid = 0, [], db.uid()
-    mail.clear(uid)
-    for s in db.q("select * from sandboxes where status='running' and user_id=? order by role='orchestrator' desc", uid):
-        try:
-            n += bool(mail.active(s))
-            actions.interrupt(s["id"])
-        except Exception:
-            failed.append(s["name"])
-    mail.clear(uid)
-    alerts.stop_all(uid)
-    return {"stopped": n, "failed": failed}
+    return alerts.halt(db.uid())
 
 
 class Bot(BaseModel):
@@ -815,19 +807,31 @@ class Bot(BaseModel):
 
 @app.get("/api/telegram")
 def telegram():
-    return alerts.bot(db.uid())
+    return {**alerts.bot(db.uid()), **chat.view(db.uid())}
 
 
 @app.put("/api/telegram")
 def put_telegram(b: Bot):
     name = alerts.set_bot(db.uid(), b.token.strip())
     db.event("user", "changed Telegram bot", None, bot=name or "removed")
-    return alerts.bot(db.uid())
+    return telegram()
 
 
 @app.get("/api/telegram/chats")
 def telegram_chats():
     return alerts.chats(db.uid())
+
+
+@app.post("/api/telegram/link")
+def telegram_link():
+    return {"url": chat.link(db.uid())}
+
+
+@app.delete("/api/telegram/link")
+def telegram_unlink():
+    chat.unlink(db.uid())
+    db.event("user", "unlinked Telegram")
+    return {"ok": True}
 
 
 class Github(BaseModel):

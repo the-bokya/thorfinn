@@ -10,7 +10,7 @@ from . import config, db, seal
 
 NAME = re.compile(r"[a-z][a-z0-9._-]{1,31}")
 RESERVED = {"user", "agent", "panel", "orchestrator", "classifier", "alerts", "auto-approve", "claude", "system", "root", "you", "deleted"}
-OWN = ("auto_approve", "classifier", "telegram", "default_policy", "orchestrator_max", "laya_last", "github")      # settings that each user has
+OWN = ("auto_approve", "classifier", "telegram", "default_policy", "orchestrator_max", "laya_last", "github", "alert_choice", "chat", "chat_tail", "chat_side", "chat_rooms", "chat_seen")      # settings that each user has
 LONG, IDLE = 7 * 86400, 2 * 86400       # a sign-in ends after a week, or after two days without use
 COOKIE = "thorfinn"
 SSH_USER, SSH_KEYS = "thorfinn", "/var/lib/thorfinn/.ssh/authorized_keys"

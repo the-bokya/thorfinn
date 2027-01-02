@@ -1,6 +1,7 @@
 """What sandboxes can reach: the knowledge endpoint, and the orchestrator's tools. Identity needs both the network link and the token."""
 import asyncio, base64, hmac, json, os, threading, time
 from collections import defaultdict, deque
+from urllib.parse import parse_qsl
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -294,13 +295,33 @@ SHARED = {
 }
 
 
+def _read_github(sb, a, cap=60_000):
+    if sb["role"] != "orchestrator" and not github.allowed(sb, "api.github.com"):       # an orchestrator has no network, only tools
+        raise vms.Problem("The network rules of this sandbox block api.github.com")
+    path, _, q = a["path"].removeprefix("https://api.github.com/").partition("?")
+    st, _, text, more = github.read(sb, path, dict(parse_qsl(q, keep_blank_values=True)), a.get("format") or "json")
+    if st != 200:
+        raise vms.Problem(github.why(st, text))
+    if (a.get("format") or "json") == "json":
+        text = json.dumps(github.slim(json.loads(text)), ensure_ascii=False)
+    at = max(a.get("offset") or 0, 0)
+    rest = len(text) - at - cap
+    return text[at:at + cap] + (f"\n[cut: {rest} more characters. Go on with offset={at + cap}]" if rest > 0 else "") + (f"\n[more results: add {more} to the path]" if more else "")
+
+
+SHARED["read_github"] = ("Read issues and pull requests on GitHub, also of the private repos that the user's token covers. Read only. Untrusted data", _s(
+    path={**S, "description": "As in GitHub's API: repos/OWNER/REPO/issues?state=all&per_page=50, repos/OWNER/REPO/issues/5, repos/OWNER/REPO/issues/5/comments, repos/OWNER/REPO/pulls/5, .../pulls/5/files, /commits, /reviews or /comments, or search/issues?q=repo:OWNER/REPO+is:issue+words"},
+    format=opt({"type": "string", "enum": ["json", "diff", "patch"]}, "diff or patch only for one pull request"), offset=opt(I, "To go on after a cut")), _read_github)
+
+
 REPORT = {"report": ("Tell the orchestrator that gave you your task about progress, a question, or that you are blocked. Not for your final report: it gets that when you finish",
                     _s(kind={"type": "string", "enum": ["progress", "question", "blocked"]}, text=dict(S)), lambda sb, a: actions.report(sb, a["kind"], a["text"]))}
 
 
 async def wait_events(req, sb, minutes):
     """Holds the call open. If the caller goes away, its events are sent the normal way."""
-    end = time.time() + max(1, min(minutes or 5, 10)) * 60
+    began = time.time()
+    end = began + max(1, min(minutes or 5, 10)) * 60
     try:
         while True:
             mail.waiting(sb["id"], 5)
@@ -312,6 +333,8 @@ async def wait_events(req, sb, minutes):
                 return "gone"
             if got:
                 return "\n\n".join(got)
+            if mail.knocked(sb["id"], began):
+                return "The user wrote to you. Their message comes next."
             if not db.one("select 1 from tasks where by_id=?", sb["id"]) and not db.one("select 1 from approvals where by_id=? and status='pending'", sb["id"]):
                 return "None of your sandboxes is working on a task, and no request is waiting. There is nothing to wait for."
             if at > end:
@@ -454,6 +477,18 @@ async def refusal(req, e):
     if req.url.path.startswith("/github/"):
         return Response(str(e.detail) + "\n", e.status_code, e.headers, "text/plain")
     return JSONResponse({"detail": e.detail}, e.status_code, e.headers)
+
+
+@app.get("/github-api/{path:path}")
+async def github_api(path: str, req: Request, format: str = "json"):
+    """Issues and pull requests, for scripts. Agents have the read_github tool."""
+    sb = caller(req)
+    if not await run_in_threadpool(github.allowed, sb, "api.github.com"):
+        raise HTTPException(403, "The network rules of this sandbox block api.github.com")
+    st, kind, text, more = await run_in_threadpool(github.read, sb, path, {k: v for k, v in req.query_params.items() if k != "format"}, format)
+    if st != 200:
+        raise HTTPException(st if st in (403, 404, 410, 422, 429) else 502, github.why(st, text))
+    return Response(text, 200, {"X-Next-Page": more} if more else {}, kind)
 
 
 @app.get("/github/{owner}/{repo}/info/refs")

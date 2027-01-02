@@ -9,6 +9,7 @@ from . import db, fc
 QUIET = 15 * 60         # seconds without a new message before the orchestrator is told
 _waiting = {}           # orchestrators that are waiting inside a tool call: they collect their events themselves
 _seen = {}              # sandbox: what its last message looked like, since when, and whether that was reported
+_knock = {}             # orchestrators that the user wrote to, and when
 _still = {}             # sandbox: since when its agent has not been running
 _looking = set()
 _pool = ThreadPoolExecutor(12)
@@ -19,16 +20,22 @@ def _get(s, path, timeout=6):
     return fc.opencode(s["id"], s["oc_password"], "GET", path, timeout=timeout)["data"]
 
 
+def _aside(s):
+    """Sessions that only write to Telegram: alerts, and quick answers in the chat."""
+    a, c = db.one("select session_id from alerts where sandbox_id=?", s["id"]), db.setting(f"chat_side:{s['user_id']}") or {}
+    return {a and a["session_id"], *c.get("all", [])}
+
+
 def active(s):
-    """Conversations that are at work now, without the one that writes Telegram alerts."""
-    a = db.one("select session_id from alerts where sandbox_id=?", s["id"])
-    return [x for x in (_get(s, "/api/session/active") or {}) if not a or x != a["session_id"]]
+    """Conversations that are at work now, without those that only write to Telegram."""
+    no = _aside(s)
+    return [x for x in (_get(s, "/api/session/active") or {}) if x not in no]
 
 
 def sessions(s):
     """Conversations of a sandbox, the latest first. People also start them in the chat itself, so the panel's own record is not enough."""
-    a = db.one("select session_id from alerts where sandbox_id=?", s["id"])
-    l = [x for x in _get(s, "/api/session") if not x.get("parentID") and not (a and x["id"] == a["session_id"])]
+    no = _aside(s)
+    l = [x for x in _get(s, "/api/session") if not x.get("parentID") and x["id"] not in no]
     return sorted(l, key=lambda x: -((x.get("time") or {}).get("updated") or 0))
 
 
@@ -217,6 +224,15 @@ def waiting(oid, seconds):
         _waiting[oid] = time.time() + seconds
     else:
         _waiting.pop(oid, None)
+
+
+def knock(oid):
+    """The user wrote to this orchestrator: do not let it sit in a waiting tool call first."""
+    _knock[oid] = time.time()
+
+
+def knocked(oid, since):
+    return _knock.get(oid, 0) > since
 
 
 def collect(oid):

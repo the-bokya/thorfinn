@@ -29,7 +29,8 @@ Every agent gets a small virtual machine of its own that you can throw away. For
 - **Knowledge base.** Agents record facts, notes and state with a small command, `kb`. Entries have tags and boxes. Steps that led to one another form a chain, drawn as a graph.
 - **Network rules.** Allow or deny by domain, IP address and port, for all sandboxes or one. Public addresses and single ports can be attached to a sandbox.
 - **Model providers.** Add as many as you like, hosted or on your own server, and pick a model from any of them for each sandbox.
-- **Private GitHub repos.** Save a read-only token in Settings, and git in your sandboxes can clone and fetch them. No sandbox sees the token.
+- **Private GitHub repos.** Save a read-only token in Settings, and your sandboxes can clone and fetch them, and read their issues and pull requests. No sandbox sees the token.
+- **Chat on Telegram.** Link your account to your bot, and write to your orchestrator from your phone. It answers at once, also in the middle of a long step, and tells you when work is done.
 - **Users and roles.** Everybody has their own sandboxes, orchestrators, knowledge, model providers, GitHub token, Telegram bot and settings, and does not see those of others. Admins manage the users and the server, and can view the panel as any user.
 
 ## Screens
@@ -143,8 +144,9 @@ If you lock yourself out: `cd /opt/sandbox-panel/backend && sudo ../venv/bin/pyt
 - An admin sees the things of somebody else only by viewing the panel as that user. A bar shows it all the time, and Activity records it for both, with both names.
 - Users cannot point the server at itself or at private networks when they add a model provider.
 - No sandbox gets the key of a model provider from Settings, not even one of an admin. An admin can let a user use the admins' providers, without showing the keys. Model calls go through the server, which adds it.
-- The GitHub token works the same way: git in a sandbox fetches through the server, which adds the token. Only clone and fetch go through, so nothing can be pushed with it, and the sandbox's network rules for github.com still hold. Every sandbox of that user can read the repos the token covers, so give it only the ones you need.
+- The GitHub token works the same way: git in a sandbox fetches through the server, which adds the token. Only clone, fetch, and reading issues and pull requests go through, so nothing can be pushed or changed with it, and the sandbox's network rules for github.com and api.github.com still hold. Every sandbox of that user can read the repos the token covers, so give it only the ones you need.
 - Password hashes, provider keys, variables, the GitHub token and the Telegram token are encrypted in the database with AES-256-GCM. The key is in `/etc/sandbox-panel/key`, for root only. Back it up apart from the database: one is useless without the other.
+- The Telegram bot obeys only the account that was linked with a one-time link, and only in a direct message. Whoever can use that Telegram account can tell your orchestrator what to do.
 - Passwords are hashed with scrypt. Sign-ins can be ended, and guessing is slowed down.
 
 Limits to know about:
@@ -165,6 +167,8 @@ cd /opt/sandbox-panel
 sudo venv/bin/python tests/e2e.py          # sandboxes, network, files, knowledge. Or only some: e2e.py net know
 sudo venv/bin/python tests/users.py        # accounts, and what one user can reach of another
 sudo venv/bin/python tests/github.py       # private GitHub repos, against a stand-in for GitHub. Runs anywhere
+sudo venv/bin/python tests/chat.py         # Telegram chat, against a pretend Telegram. Runs anywhere
+sudo venv/bin/python tests/alerts.py       # when alerts go out. Runs anywhere
 sudo venv/bin/python tests/agents.py       # agents and approvals, with a scripted model
 sudo venv/bin/python tests/events.py       # events between agents, with a real model
 ```

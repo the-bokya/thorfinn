@@ -9,22 +9,27 @@ import { NativeSelect, NativeSelectOption as O } from "@/components/ui/native-se
 import { Textarea } from "@/components/ui/textarea"
 import { act, ago, api, usePoll } from "@/lib/api"
 
-type Bot = { set: boolean; name: string }
+type Bot = { set: boolean; name: string; linked: string; trouble: string }
 type Chat = { id: string; type: string; name: string }
 type A = { on: boolean; chat: string; chat_name: string; every: number; about: string; quiet: boolean; last_at: number | null; last_text: string; error: string | null; next_at: number | null; busy: boolean }
 
 /** One bot for all orchestrators of a user. The token is never sent back to the browser. */
 export function TelegramBot() {
-  const { data, reload } = usePoll<Bot>("/telegram", 30_000)
-  const [t, setT] = useState("")
+  const { data, reload } = usePoll<Bot>("/telegram", 5000)
+  const [t, setT] = useState(""), [url, setUrl] = useState("")
   const [confirm, ask] = useConfirm()
   const save = async (token: string) => { if (await act(token ? "Save bot" : "Remove bot", () => api("PUT", "/telegram", { token }))) { setT(""); reload() } }
-  return (
+  return (<>
     <Row label="Bot" info="Create one with @BotFather and paste its token. No sandbox can see it.">
-      {data?.set && <div className="flex h-7 items-center gap-1.5"><span className="font-medium">@{data.name}</span><Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => ask({ title: `Remove @${data.name}?`, text: "All orchestrators stop sending alerts.", label: "Remove", go: () => save("") })}>Remove</Button></div>}
+      {data?.set && <div className="flex h-7 items-center gap-1.5"><span className="font-medium">@{data.name}</span><Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => ask({ title: `Remove @${data.name}?`, text: "Alerts and chat on Telegram stop.", label: "Remove", go: () => save("") })}>Remove</Button></div>}
       <form className="flex w-full gap-1.5" onSubmit={(e) => { e.preventDefault(); save(t) }}><Input aria-label="Bot token" type="password" autoComplete="off" placeholder={data?.set ? "New token, to replace it" : "123456789:ABC…"} value={t} onChange={(e) => setT(e.target.value)} />{t.trim() && <Button type="submit">Save bot</Button>}</form>{confirm}
     </Row>
-  )
+    {data?.set && <Row label="Chat" info="Talk to your orchestrator in a direct message with the bot. Only the account you link can. Open the link and press Start. It works once, for 10 minutes.">
+      <div className="flex min-h-7 flex-wrap items-center gap-1.5">{data.linked ? <><span className="font-medium">{data.linked}</span><Button size="sm" variant="ghost" className="text-muted-foreground" onClick={() => ask({ title: "Unlink Telegram?", text: "You can no longer chat with your orchestrator there. Alerts go on.", label: "Unlink", go: () => act("Unlink Telegram", () => api("DELETE", "/telegram/link")).then(() => { setUrl(""); reload() }) })}>Unlink</Button></>
+        : url ? <Button nativeButton={false} render={<a href={url} target="_blank" rel="noreferrer" />}>Open Telegram</Button> : <Button variant="outline" onClick={() => act("Make link", async () => setUrl((await api<{ url: string }>("POST", "/telegram/link")).url))}>Link my Telegram</Button>}
+        {data.trouble && <span className="text-destructive">{data.trouble}</span>}</div>
+    </Row>}
+  </>)
 }
 
 const UNITS: [string, number][] = [["minutes", 1], ["hours", 60]]
